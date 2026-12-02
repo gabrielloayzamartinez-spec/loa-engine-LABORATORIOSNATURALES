@@ -80,7 +80,7 @@ const server = app.listen(PORT, '0.0.0.0', async () => {
 
   // 2.2 Hidratación del estado persistente (cursores + learning_brain + cola vTiger).
   hydrateAllStores()
-    .then(() => hydrateCursorStates(['PALACIOS', 'BENAVIDES']))
+    .then(() => hydrateCursorStates(['PALACIOS', 'BENAVIDES', 'ROOSEVELT', 'PIURA']))
     .then(() => hydrateVtigerRetryQueue())
     .then(() => learningBrain.hydrate())
     .catch(err => console.warn(`[INIT] [STATE-WARN] Hidratación diferida con errores: ${err.message}. El motor continúa con estado en memoria.`));

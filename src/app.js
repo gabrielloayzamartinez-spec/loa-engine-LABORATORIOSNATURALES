@@ -543,6 +543,7 @@ async function runExpressAssignment() {
       // bridge, el propio radar...), así que usarlo como señal provoca reprocesos en
       // cadena. Verificado en producción: contactos ruteados 15 veces en 20 minutos.
       const ultimoMensajePorContacto = new Map();
+      const ultimoTipoMsgPorContacto = new Map();
       try {
         const convUrl = `https://services.leadconnectorhq.com/conversations/search?locationId=${loc.id}&limit=100`;
         const convRes = await fetchWithRetry(convUrl, { headers: { ...loc.headers, 'Version': '2021-04-15' } });
@@ -551,8 +552,10 @@ async function runExpressAssignment() {
           for (const cv of (convData.conversations || [])) {
             if (!cv.contactId) continue;
             const fechaMsg = new Date(cv.lastMessageDate || 0).getTime();
-            if (fechaMsg > (ultimoMensajePorContacto.get(cv.contactId) || 0)) {
+            if (fechaMsg >= (ultimoMensajePorContacto.get(cv.contactId) || 0)) {
               ultimoMensajePorContacto.set(cv.contactId, fechaMsg);
+              const tp = String(cv.lastMessageType || cv.type || '').toLowerCase();
+              if (tp) ultimoTipoMsgPorContacto.set(cv.contactId, tp);
             }
             const existing = contacts.find(c => c.id === cv.contactId);
             if (!existing) {
@@ -678,6 +681,13 @@ async function runExpressAssignment() {
           const mensajeMs = ultimoMensajePorContacto.get(contact.id) || 0;
           if (mensajeMs > 0 && !esDeHoyLima(mensajeMs)) return;
 
+          // Omitir WSP/SMS/Email directo desde el radar (ahorra cuota API; WSP/SMS lo gestiona GHL).
+          const tipoConv = ultimoTipoMsgPorContacto.get(contact.id) || '';
+          if (/sms|twilio|whatsapp|wsp|type_custom_provider|custom[-_ ]?provider|waba|email|type_email/.test(tipoConv)) {
+            processedContactTimestamps.set(contact.id, Math.max(Date.now(), mensajeMs));
+            return;
+          }
+
           countNew++;
           const edadMin = Math.round((Date.now() - updatedAt) / 60000);
           if (edadMin > retrasoMaxMin) retrasoMaxMin = edadMin;
@@ -706,7 +716,7 @@ async function runExpressAssignment() {
               const tieneProv = tagsList.some(t => t.startsWith('prov-'));
               const edadMs = Date.now() - new Date(contact.dateAdded || 0).getTime();
               const esReciente = Number.isFinite(edadMs) && edadMs < 2 * 60 * 60 * 1000;
-              if (tieneProv || !esReciente) {
+              if (result === 'SUCCESS' || result === 'SKIPPED_SYSTEM_MESSAGE' || tieneProv || !esReciente) {
                 processedContactTimestamps.set(contact.id, Date.now());
                 stats.contactsProcessed++;
               } else {
@@ -1423,10 +1433,8 @@ app.post('/webhook/ghl-contact', async (req, res) => {
       ''
     ).toUpperCase().trim();
 
-    if (detectedSede === 'BENAVIDES') {
-      effectiveLocId = SEDES_GATEWAY.BENAVIDES.ghl.locationId;
-    } else if (detectedSede === 'PALACIOS') {
-      effectiveLocId = SEDES_GATEWAY.PALACIOS.ghl.locationId;
+    if (detectedSede && SEDES_GATEWAY[detectedSede]?.ghl?.locationId) {
+      effectiveLocId = SEDES_GATEWAY[detectedSede].ghl.locationId;
     }
     if (!contactData.id) {
       
@@ -2581,6 +2589,8 @@ async function reprocesarConversacionesDesde(desdeMs) {
           if (!t || t < desdeMs) { finDeVentana = true; break; }
 
           delDia++;
+          const tipoConvDia = String(cv.lastMessageType || cv.type || '').toLowerCase();
+          if (/sms|twilio|whatsapp|wsp|type_custom_provider|custom[-_ ]?provider|waba|email|type_email/.test(tipoConvDia)) continue;
           // Se guarda CUANDO lo procesamos y se exige un MENSAJE POSTERIOR: asi el
           // ciclo de 10 min no repite trabajo ni satura vTiger.
           const procesadoEn = procesadosDelDia.get(cv.contactId) || 0;

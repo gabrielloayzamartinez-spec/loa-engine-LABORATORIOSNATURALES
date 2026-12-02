@@ -1,6 +1,8 @@
 import crypto from 'crypto';
 import { META_CONFIG, PAGE_TAG_MAP, SEDES_GATEWAY, getMetaConfigBySede } from '../config/index.js';
 import { fetchConTimeout } from '../utils/http_timeout.js';
+import { normalizeToE164 } from '../utils/geo_phone_sanitizer.js';
+import { getMetaLeadByPhone, recordMetaLeadPhoneMatch } from './meta_referral_store.js';
 
 const { graphApiVersion, accessToken, adAccountId, pixelId, exclusionAudienceId } = META_CONFIG;
 const GRAPH_BASE = `https://graph.facebook.com/${graphApiVersion}`;
@@ -105,8 +107,61 @@ export function getMetaCandidateTokens(options = {}) {
 }
 
 /**
+ * Extrae `form_id` / plantilla CTM Lead Gen embebidos dentro de `creative.object_story_spec`
+ * (incluyendo `call_to_action.value.lead_gen_form_id` y `page_welcome_message`).
+ */
+export function extractFormInfoFromCreative(creative = {}) {
+  const out = {
+    formId: null,
+    ctmTemplateId: null,
+    landingScreenType: null,
+    isMessengerLeadGen: false
+  };
+  if (!creative || typeof creative !== 'object') return out;
+
+  const stack = [creative.object_story_spec || creative];
+  const visited = new Set();
+
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (!node || typeof node !== 'object' || visited.has(node)) continue;
+    visited.add(node);
+
+    for (const [key, val] of Object.entries(node)) {
+      if (val === undefined || val === null) continue;
+      const lowKey = String(key).toLowerCase();
+
+      if (lowKey === 'page_welcome_message' && typeof val === 'string') {
+        try {
+          const parsed = JSON.parse(val);
+          if (parsed && typeof parsed === 'object') stack.push(parsed);
+        } catch { /* texto libre no JSON */ }
+        continue;
+      }
+
+      if ((lowKey === 'lead_gen_form_id' || lowKey === 'original_lead_form_id') && /^\d{8,25}$/.test(String(val).trim())) {
+        if (!out.formId) out.formId = String(val).trim();
+      } else if (lowKey === 'ctm_lead_gen_template_id' && /^\d{8,25}$/.test(String(val).trim())) {
+        out.ctmTemplateId = String(val).trim();
+        out.isMessengerLeadGen = true;
+      } else if (lowKey === 'landing_screen_type') {
+        out.landingScreenType = String(val).trim();
+        if (/lead_gen/i.test(out.landingScreenType)) out.isMessengerLeadGen = true;
+      } else if (lowKey === 'is_lead_gen_multi_channel' && val === true) {
+        out.isMessengerLeadGen = true;
+      }
+
+      if (typeof val === 'object') stack.push(val);
+    }
+  }
+
+  if (!out.formId && out.ctmTemplateId) out.formId = out.ctmTemplateId;
+  return out;
+}
+
+/**
  * 1. Consultar Metadatos Reales de un Anuncio en Meta Graph API
- * Extrae: Nombre de Campaña, Conjunto de Anuncios y Título del Creativo
+ * Extrae: Nombre de Campaña, Conjunto de Anuncios, Título del Creativo y Form ID embebido
  * Enruta dinámicamente a la Meta App de la sede respectiva para no saturar cuotas,
  * con failover automático a tokens secundarios en caso de rate-limiting (HTTP 429) o caducidad.
  */
@@ -126,29 +181,41 @@ export async function getMetaAdDetails(adId, options = {}) {
   // [TOPE DE INTENTOS] Se acota la lista de tokens: el de la sede va primero, así
   // que el caso normal resuelve al primer intento y los demás son contingencia.
   const candidateTokens = getMetaCandidateTokens(options).slice(0, MAX_TOKEN_INTENTOS);
+  const fullFields = 'id,name,campaign{id,name},adset{id,name},creative{id,title,body,object_story_spec}';
+  const basicFields = 'id,name,campaign{id,name},adset{id,name},creative{id,title,body}';
 
   // Probar candidateTokens en orden
   for (const token of candidateTokens) {
     if (!token) continue;
     try {
-      const url = `${GRAPH_BASE}/${adId}?fields=id,name,campaign{id,name},adset{id,name},creative{id,title,body}&access_token=${token}`;
+      let url = `${GRAPH_BASE}/${adId}?fields=${encodeURIComponent(fullFields)}&access_token=${token}`;
       if (global.apiCounters) global.apiCounters.meta++;
-      const res = await fetchConTimeout(url, {}, META_AD_TIMEOUT_MS);
-      if (!res.ok) {
+      let res = await fetchConTimeout(url, {}, META_AD_TIMEOUT_MS);
+      let data = res.ok ? await res.json() : await res.json().catch(() => null);
+
+      if ((!res.ok || data?.error) && data?.error?.code === 100) {
+        url = `${GRAPH_BASE}/${adId}?fields=${encodeURIComponent(basicFields)}&access_token=${token}`;
+        if (global.apiCounters) global.apiCounters.meta++;
+        res = await fetchConTimeout(url, {}, META_AD_TIMEOUT_MS);
+        data = res.ok ? await res.json() : null;
+      }
+
+      if (!res.ok || !data || data.error) {
         // En caso de rate-limit (429), token expirado (190) o error de app, reintentar con siguiente token
         continue;
       }
-      const data = await res.json();
-      if (!data || data.error) continue;
 
+      const creativeForm = extractFormInfoFromCreative(data.creative);
       const details = {
         adId: data.id,
-        adName: data.name || 'Anuncio Meta',
+        adName: data.name || null,
         campaignId: data.campaign?.id || null,
-        campaignName: data.campaign?.name || 'Campaña Meta',
+        campaignName: data.campaign?.name || null,
         adsetId: data.adset?.id || null,
-        adsetName: data.adset?.name || 'Conjunto de Anuncios',
-        creativeTitle: data.creative?.title || data.creative?.body || 'Creativo'
+        adsetName: data.adset?.name || null,
+        creativeTitle: data.creative?.title || data.creative?.body || null,
+        formId: creativeForm.formId || null,
+        isMessengerLeadGen: creativeForm.isMessengerLeadGen
       };
 
       adCache.set(adId, { timestamp: now, data: details });
@@ -163,6 +230,241 @@ export async function getMetaAdDetails(adId, options = {}) {
   // tokens por cada contacto que traiga el mismo anuncio irreconocible.
   adCache.set(adId, { timestamp: now, data: null });
   return null;
+}
+
+const pageTokenCache = new Map();
+const formCache = new Map();
+
+/**
+ * Obtiene el Page Access Token de una fanpage probando todos los tokens candidatos
+ * de las Meta Apps (incluido el System User maestro). Cacheado 30 min.
+ */
+export async function getMetaPageAccessToken(pageId, options = {}) {
+  if (!pageId) return null;
+  const key = String(pageId).trim();
+  const cached = pageTokenCache.get(key);
+  if (cached && (Date.now() - cached.ts) < 30 * 60 * 1000) {
+    return cached.token;
+  }
+
+  const candidateTokens = getMetaCandidateTokens({ pageId: key, ...options }).slice(0, MAX_TOKEN_INTENTOS);
+  for (const tok of candidateTokens) {
+    if (!tok) continue;
+    try {
+      const url = `${GRAPH_BASE}/${key}?fields=access_token,name&access_token=${encodeURIComponent(tok)}`;
+      if (global.apiCounters) global.apiCounters.meta++;
+      const res = await fetchConTimeout(url, {}, META_AD_TIMEOUT_MS);
+      if (!res.ok) continue;
+      const data = await res.json();
+      if (data?.access_token) {
+        pageTokenCache.set(key, { token: data.access_token, pageName: data.name || null, ts: Date.now() });
+        return data.access_token;
+      }
+    } catch { /* intentar siguiente token */ }
+  }
+  return null;
+}
+
+/**
+ * Consulta metadatos de un formulario Lead Ads (nombre + página) desde Meta App
+ * cuando el form_id aún no está catalogado en `meta_forms.js`. Cacheado 1 hora.
+ */
+export async function getMetaFormDetails(formId, pageId = '', options = {}) {
+  if (!formId) return null;
+  const fKey = String(formId).trim();
+  const now = Date.now();
+  const cached = formCache.get(fKey);
+  if (cached) {
+    const ttl = cached.data ? CACHE_TTL : NEGATIVE_CACHE_TTL;
+    if (now - cached.ts < ttl) return cached.data;
+  }
+
+  const tokensToTry = [];
+  if (pageId) {
+    const pageTok = await getMetaPageAccessToken(pageId, options);
+    if (pageTok) tokensToTry.push(pageTok);
+  }
+  for (const t of getMetaCandidateTokens({ pageId, ...options }).slice(0, MAX_TOKEN_INTENTOS)) {
+    if (t && !tokensToTry.includes(t)) tokensToTry.push(t);
+  }
+
+  for (const tok of tokensToTry) {
+    try {
+      const url = `${GRAPH_BASE}/${fKey}?fields=id,name,page{id,name}&access_token=${encodeURIComponent(tok)}`;
+      if (global.apiCounters) global.apiCounters.meta++;
+      const res = await fetchConTimeout(url, {}, META_AD_TIMEOUT_MS);
+      if (!res.ok) continue;
+      const data = await res.json();
+      if (data && !data.error && data.id) {
+        const details = {
+          formId: String(data.id),
+          formName: data.name || null,
+          pageId: data.page?.id ? String(data.page.id) : (pageId ? String(pageId) : null),
+          pageName: data.page?.name || null
+        };
+        formCache.set(fKey, { data: details, ts: now });
+        return details;
+      }
+    } catch { /* intentar siguiente token */ }
+  }
+
+  formCache.set(fKey, { data: null, ts: now });
+  return null;
+}
+
+const pageFormsListCache = new Map();
+const pageFormLeadsCache = new Map();
+const pageLeadsInFlight = new Map();
+const PAGE_FORMS_LIST_TTL_MS = 15 * 60 * 1000;
+const PAGE_FORM_LEADS_TTL_MS = 3 * 60 * 1000;
+
+function extractNormalizedPhoneFromFieldData(fieldData = []) {
+  const fields = Array.isArray(fieldData) ? fieldData : [];
+  for (const f of fields) {
+    const fname = String(f?.name || '')
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '');
+    if (!/(phone|telefono|tel|celular|movil)/.test(fname)) continue;
+    const raw = Array.isArray(f?.values) ? f.values[0] : f?.values;
+    const norm = normalizeToE164(raw) || normalizeToE164(raw, { estricto: false });
+    if (norm) return norm;
+  }
+  return '';
+}
+
+async function getActiveFormsForPage(pageId, pageToken) {
+  const key = String(pageId || '').trim();
+  const cached = pageFormsListCache.get(key);
+  if (cached && (Date.now() - cached.ts) < PAGE_FORMS_LIST_TTL_MS) {
+    return cached.forms;
+  }
+
+  try {
+    const url = `${GRAPH_BASE}/${key}/leadgen_forms?fields=id,name,status,leads_count,created_time&limit=50&access_token=${encodeURIComponent(pageToken)}`;
+    if (global.apiCounters) global.apiCounters.meta++;
+    const res = await fetchConTimeout(url, {}, META_AD_TIMEOUT_MS);
+    if (!res.ok) return [];
+    const json = await res.json();
+    const forms = (Array.isArray(json?.data) ? json.data : [])
+      .filter(f => f?.id && String(f.status || 'ACTIVE').toUpperCase() === 'ACTIVE' && Number(f.leads_count || 0) > 0);
+    pageFormsListCache.set(key, { forms, ts: Date.now() });
+    return forms;
+  } catch {
+    return [];
+  }
+}
+
+async function buildPageFormLeadIndex(cleanPageId, pageToken, forms, formIdHint, limitPerForm) {
+  const queue = [];
+  const pushForm = (f) => {
+    if (f?.id && !queue.some(q => String(q.id) === String(f.id))) queue.push(f);
+  };
+  if (formIdHint) {
+    const hinted = forms.find(f => String(f.id) === String(formIdHint));
+    pushForm(hinted || { id: String(formIdHint), name: '' });
+  }
+  const byVol = [...forms].sort((a, b) => Number(b.leads_count || 0) - Number(a.leads_count || 0)).slice(0, 4);
+  const byRecency = [...forms].sort((a, b) => (new Date(b.created_time || 0).getTime() || 0) - (new Date(a.created_time || 0).getTime() || 0)).slice(0, 4);
+  for (const f of [...byVol, ...byRecency]) {
+    if (queue.length >= 8) break;
+    pushForm(f);
+  }
+  if (queue.length === 0) return new Map();
+
+  const byPhone = new Map();
+  const leadFields = 'id,created_time,form_id,ad_id,ad_name,adset_id,adset_name,campaign_id,campaign_name,field_data';
+  const responses = await Promise.all(queue.map(async (f) => {
+    try {
+      const url = `${GRAPH_BASE}/${f.id}/leads?fields=${encodeURIComponent(leadFields)}&limit=${limitPerForm}&access_token=${encodeURIComponent(pageToken)}`;
+      if (global.apiCounters) global.apiCounters.meta++;
+      const r = await fetchConTimeout(url, {}, 5000);
+      if (!r.ok) return { form: f, leads: [] };
+      const json = await r.json();
+      return { form: f, leads: Array.isArray(json?.data) ? json.data : [] };
+    } catch {
+      return { form: f, leads: [] };
+    }
+  }));
+
+  for (const { form, leads } of responses) {
+    for (const lead of leads) {
+      const leadPhone = extractNormalizedPhoneFromFieldData(lead.field_data);
+      if (!leadPhone) continue;
+      const createdMs = new Date(lead.created_time || 0).getTime() || 0;
+      const prev = byPhone.get(leadPhone);
+      if (prev && (new Date(prev.createdTime || 0).getTime() || 0) > createdMs) continue;
+
+      byPhone.set(leadPhone, {
+        pageId: cleanPageId,
+        phone: leadPhone,
+        leadId: lead.id ? String(lead.id) : null,
+        formId: String(lead.form_id || form.id || '').trim() || null,
+        formName: form.name || null,
+        adId: lead.ad_id ? String(lead.ad_id).trim() : null,
+        adName: lead.ad_name || null,
+        adsetId: lead.adset_id ? String(lead.adset_id).trim() : null,
+        adsetName: lead.adset_name || null,
+        campaignId: lead.campaign_id ? String(lead.campaign_id).trim() : null,
+        campaignName: lead.campaign_name || null,
+        createdTime: lead.created_time || null
+      });
+    }
+  }
+  return byPhone;
+}
+
+/**
+ * Busca en Meta `/{pageId}/leadgen_forms -> /{formId}/leads` un envío reciente que
+ * coincida ESTRICTAMENTE por teléfono E.164 (llave única, cero homonimia).
+ * Usa caché en RAM (24h en store + índice paralelo single-flight de 3 min) para proteger cuota.
+ */
+export async function findMetaLeadByPhoneForPage({
+  pageId = '',
+  phone = '',
+  formIdHint = null,
+  limitPerForm = 20,
+  options = {}
+} = {}) {
+  const cleanPageId = String(pageId || '').trim();
+  const cleanPhone = normalizeToE164(phone) || normalizeToE164(phone, { estricto: false });
+  if (!cleanPageId || !cleanPhone) return null;
+
+  // 1. RAM / Disco inmediato (0ms)
+  const localHit = getMetaLeadByPhone(cleanPageId, cleanPhone);
+  if (localHit && (localHit.formId || localHit.adId)) {
+    return localHit;
+  }
+
+  // 2. Índice cacheado de envíos recientes por página (3 min)
+  const cacheKey = `${cleanPageId}:${limitPerForm}`;
+  const cachedIdx = pageFormLeadsCache.get(cacheKey);
+  if (cachedIdx && (Date.now() - cachedIdx.ts) < PAGE_FORM_LEADS_TTL_MS) {
+    const hit = cachedIdx.byPhone.get(cleanPhone) || null;
+    if (hit) recordMetaLeadPhoneMatch(hit);
+    return hit;
+  }
+
+  // 3. Construcción single-flight en 1 ola paralela
+  let inflight = pageLeadsInFlight.get(cacheKey);
+  if (!inflight) {
+    inflight = (async () => {
+      const pageToken = await getMetaPageAccessToken(cleanPageId, options);
+      if (!pageToken) return new Map();
+      const forms = await getActiveFormsForPage(cleanPageId, pageToken);
+      const byPhone = await buildPageFormLeadIndex(cleanPageId, pageToken, forms, formIdHint, limitPerForm);
+      pageFormLeadsCache.set(cacheKey, { byPhone, ts: Date.now() });
+      return byPhone;
+    })().finally(() => {
+      pageLeadsInFlight.delete(cacheKey);
+    });
+    pageLeadsInFlight.set(cacheKey, inflight);
+  }
+
+  const byPhone = await inflight;
+  const match = byPhone.get(cleanPhone) || null;
+  if (match) recordMetaLeadPhoneMatch(match);
+  return match;
 }
 
 /**

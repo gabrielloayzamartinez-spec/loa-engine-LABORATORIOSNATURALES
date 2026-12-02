@@ -29,7 +29,13 @@ export const NOMBRE_FIELD_FORM_ID = process.env.GHL_FORM_ID_FIELD_NAME || 'id_fo
  */
 export const GHL_FORM_ID_FIELD_IDS = {
   PALACIOS: 'ZGcmoMyhX0pHvat8ipHo',
-  '5NqOaPYqWyIw2FPBfoRg': 'ZGcmoMyhX0pHvat8ipHo'
+  '5NqOaPYqWyIw2FPBfoRg': 'ZGcmoMyhX0pHvat8ipHo',
+  BENAVIDES: '5qMMopb8iibIrZaHosDQ',
+  'QXcNBK6XCgpQaZ81Z8pv': '5qMMopb8iibIrZaHosDQ',
+  ROOSEVELT: '85bkwByKFuaDosLZI4kq',
+  'SETlaGKhBpbqfBSzzpIB': '85bkwByKFuaDosLZI4kq',
+  PIURA: 'be7qvRzNKYzxB36NGAll',
+  '9J4pKs5f7OcaokdhyurW': 'be7qvRzNKYzxB36NGAll'
 };
 
 /**

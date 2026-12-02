@@ -138,6 +138,30 @@ export function extraerPsidDeMensaje(mensaje) {
   return null;
 }
 
+/**
+ * Extrae el PSID de Meta desde las estructuras de atribución de GHL (`pSid` / `mediumId`),
+ * necesario cuando GHL no incluye `senderId` dentro de `m.meta.fb` de los mensajes.
+ */
+export function extraerPsidDeContacto(contacto) {
+  if (!contacto || typeof contacto !== 'object') return null;
+  const candAttrs = [
+    contacto.lastAttributionSource,
+    ...(Array.isArray(contacto.attributions) ? [...contacto.attributions].reverse() : []),
+    contacto.attributionSource
+  ];
+  const directa = contacto.psid || contacto.pSid;
+  if (directa && String(directa).trim()) return String(directa).trim();
+
+  for (const attr of candAttrs) {
+    if (!attr || typeof attr !== 'object') continue;
+    const p = attr.pSid || attr.psid || (String(attr.medium || '').toLowerCase() === 'facebook' ? attr.mediumId : null);
+    if (p && /^\d{8,25}$/.test(String(p).trim())) {
+      return String(p).trim();
+    }
+  }
+  return null;
+}
+
 /** Recorre mensajes para obtener el primer PSID disponible. */
 export function extraerPsidDeMensajes(mensajes = []) {
   for (const m of mensajes) {
@@ -201,7 +225,7 @@ export function resolverAdId({
   }
 
   // 2. Respaldo Clave de Meta Webhook (Segundo 0-1) capturado por Agent 4 (por PSID).
-  const targetPsid = psid || extraerPsidDeMensajes(mensajes) || contacto?.psid || null;
+  const targetPsid = psid || extraerPsidDeMensajes(mensajes) || extraerPsidDeContacto(contacto) || null;
   if (targetPsid) {
     const metaRef = getMetaReferralByPsid(targetPsid);
     if (metaRef?.adId && isValidMetaAdId(metaRef.adId)) {

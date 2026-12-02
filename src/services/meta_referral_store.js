@@ -19,10 +19,13 @@
 
 import fs from 'fs';
 import path from 'path';
+import { normalizeToE164 } from '../utils/geo_phone_sanitizer.js';
 
 const DATA_DIR = path.join(process.cwd(), 'data');
 const BACKUP_FILE = path.join(DATA_DIR, 'state_meta_referrals.json');
+const LEAD_MATCH_FILE = path.join(DATA_DIR, 'state_meta_lead_matches.json');
 const DEFAULT_TTL_MS = 2 * 60 * 60 * 1000; // 2 horas
+const LEAD_MATCH_TTL_MS = 24 * 60 * 60 * 1000; // 24 horas
 
 function ensureDataDir() {
   try {
@@ -36,7 +39,14 @@ const referralsByPsid = new Map();
 // Mapa en memoria: pageId -> lista de { adId, refParam, pageId, psid, timestamp } (últimos 50)
 const referralsByPage = new Map();
 
+// Mapa en memoria: `${pageId}:${phoneE164}` (y fallback `phoneE164`) -> leadgen match
+const leadMatchesByKey = new Map();
+
 let isHydrated = false;
+
+function normalizePhoneKey(phone) {
+  return normalizeToE164(phone) || normalizeToE164(phone, { estricto: false }) || '';
+}
 
 function hydrateFromDisk() {
   if (isHydrated) return;
@@ -51,6 +61,19 @@ function hydrateFromDisk() {
           if (item?.psid && item.timestamp && (now - item.timestamp) < DEFAULT_TTL_MS) {
             referralsByPsid.set(String(item.psid), item);
             pushToPageMap(item);
+          }
+        }
+      }
+    }
+    if (fs.existsSync(LEAD_MATCH_FILE)) {
+      const rawLeads = fs.readFileSync(LEAD_MATCH_FILE, 'utf-8');
+      const dataLeads = JSON.parse(rawLeads);
+      const now = Date.now();
+      if (Array.isArray(dataLeads)) {
+        for (const item of dataLeads) {
+          if (item?.phone && item.timestamp && (now - item.timestamp) < LEAD_MATCH_TTL_MS) {
+            if (item.pageId) leadMatchesByKey.set(`${item.pageId}:${item.phone}`, item);
+            leadMatchesByKey.set(item.phone, item);
           }
         }
       }
@@ -177,6 +200,103 @@ export function getLatestMetaReferralByPageId(pageId, maxAgeMs = 5 * 60 * 1000) 
 export function getMetaReferralStoreStats() {
   return {
     totalPsids: referralsByPsid.size,
-    pagesTracked: referralsByPage.size
+    pagesTracked: referralsByPage.size,
+    leadMatches: leadMatchesByKey.size
   };
+}
+
+let leadSaveTimer = null;
+function persistLeadMatchesToDisk() {
+  if (leadSaveTimer) return;
+  leadSaveTimer = setTimeout(() => {
+    leadSaveTimer = null;
+    try {
+      ensureDataDir();
+      const now = Date.now();
+      const seen = new Set();
+      const items = [];
+      for (const [k, item] of leadMatchesByKey.entries()) {
+        if ((now - item.timestamp) >= LEAD_MATCH_TTL_MS) {
+          leadMatchesByKey.delete(k);
+          continue;
+        }
+        const sig = `${item.pageId || ''}:${item.phone}`;
+        if (!seen.has(sig)) {
+          seen.add(sig);
+          items.push(item);
+        }
+      }
+      const tmp = `${LEAD_MATCH_FILE}.tmp.${Date.now()}`;
+      fs.writeFileSync(tmp, JSON.stringify(items, null, 2), 'utf-8');
+      fs.renameSync(tmp, LEAD_MATCH_FILE);
+    } catch (err) {
+      console.warn(`[MetaReferralStore] [LEAD-PERSIST-WARN] ${err.message}`);
+    }
+  }, 1000);
+}
+
+/**
+ * Registra un match leadgen (Meta Instant Form / Messenger Form) indexado estrictamente
+ * por teléfono normalizado E.164 (llave única) para cruce instantáneo con Messenger.
+ */
+export function recordMetaLeadPhoneMatch({
+  pageId = '',
+  phone = '',
+  leadId = null,
+  formId = null,
+  formName = null,
+  adId = null,
+  adName = null,
+  adsetId = null,
+  adsetName = null,
+  campaignId = null,
+  campaignName = null,
+  hasInboxUrl = false,
+  createdTime = null
+} = {}) {
+  const cleanPhone = normalizePhoneKey(phone);
+  if (!cleanPhone || (!formId && !adId)) return null;
+  const cleanPageId = String(pageId || '').trim();
+  const item = {
+    pageId: cleanPageId,
+    phone: cleanPhone,
+    leadId: leadId ? String(leadId).trim() : null,
+    formId: formId ? String(formId).trim() : null,
+    formName: formName ? String(formName).trim() : null,
+    adId: adId ? String(adId).trim() : null,
+    adName: adName ? String(adName).trim() : null,
+    adsetId: adsetId ? String(adsetId).trim() : null,
+    adsetName: adsetName ? String(adsetName).trim() : null,
+    campaignId: campaignId ? String(campaignId).trim() : null,
+    campaignName: campaignName ? String(campaignName).trim() : null,
+    hasInboxUrl: Boolean(hasInboxUrl),
+    createdTime: createdTime || null,
+    timestamp: Date.now()
+  };
+
+  if (cleanPageId) leadMatchesByKey.set(`${cleanPageId}:${cleanPhone}`, item);
+  leadMatchesByKey.set(cleanPhone, item);
+  persistLeadMatchesToDisk();
+  return item;
+}
+
+/**
+ * Obtiene un match reciente de Lead Ads / Messenger Form por teléfono E.164 (y pageId opcional).
+ */
+export function getMetaLeadByPhone(pageId = '', phone = '') {
+  const cleanPhone = normalizePhoneKey(phone);
+  if (!cleanPhone) return null;
+  const cleanPageId = String(pageId || '').trim();
+  const keys = cleanPageId ? [`${cleanPageId}:${cleanPhone}`, cleanPhone] : [cleanPhone];
+  const now = Date.now();
+  for (const key of keys) {
+    const item = leadMatchesByKey.get(key);
+    if (!item) continue;
+    if ((now - item.timestamp) >= LEAD_MATCH_TTL_MS) {
+      leadMatchesByKey.delete(key);
+      continue;
+    }
+    return item;
+  }
+  return null;
 }

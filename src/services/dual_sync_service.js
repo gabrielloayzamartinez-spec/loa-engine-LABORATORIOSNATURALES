@@ -43,6 +43,7 @@ import { recordAuditEvent } from './audit_logger.js';
 import { detectarSedeEnTexto } from './contact_collision_service.js';
 import { readSecret } from '../config/secrets.js';
 import { deberiaSaltar, deberiaSaltarVtiger } from './payload_hash_gate.js';
+import { marcarAtendido } from './lead_activity_memory.js';
 
 // ------------------------------------------------------------------------------
 // 1. CONFIGURACIÓN (todo por entorno; nada hardcodeado)
@@ -793,7 +794,10 @@ export function buildUpsertPayloads(vContact = {}, opts = {}) {
   // "TERCER"), sin normalizar mayusculas ni traducir, para no alterar el dato.
   push(fieldIdsCentral, 'sexo', String(vContact.cf_2821 || '').trim());
   push(fieldIdsCentral, 'etapaComercial', vContact.cf_994 || '');
-  push(fieldIdsCentral, 'estadoComercial', vContact.cf_1876 || '');
+  const estadoComercialSaneado = compras > 0
+    ? 'CONVERTIDO'
+    : (String(vContact.cf_1876 || '').trim().toUpperCase() === 'CONVERTIDO' ? 'SIN VENTA' : (vContact.cf_1876 || 'SIN VENTA'));
+  push(fieldIdsCentral, 'estadoComercial', estadoComercialSaneado);
   push(fieldIdsCentral, 'asesorAsignado', vContact.wcf_acf_atf_3390 || '');
   push(fieldIdsCentral, 'fechaCreacion', String(vContact.createdtime || '').slice(0, 10));
   // [SEGMENTACIÓN] Misma fecha en el campo DATE (filtrable por rango).
@@ -868,7 +872,7 @@ export function buildUpsertPayloads(vContact = {}, opts = {}) {
   // La sede tambien recibe el sexo (es dato de atencion al cliente).
   pushSede('sexo', String(vContact.cf_2821 || '').trim());
   pushSede('etapaComercial', vContact.cf_994 || '');
-  pushSede('estadoComercial', vContact.cf_1876 || '');
+  pushSede('estadoComercial', estadoComercialSaneado);
   if (vContact.cf_2572) {
     let prov = String(vContact.cf_2572).trim().toUpperCase();
     if (/pikalex|pikales/i.test(prov)) prov = 'CLICK2RING';
@@ -1185,6 +1189,11 @@ export async function upsertWithHistoryProtection(payload, ctx = {}) {
   if (res.status === 200 || res.status === 201) {
     const data = await res.json().catch(() => ({}));
     const contactId = data?.contact?.id || data?.id || null;
+    if (contactId) {
+      // [ANTI-BUCLE] Marca el contacto como atendido para evitar que el Radar Nivel 1
+      // lo vuelva a rutear cuando detecte que su date_updated cambió por esta escritura.
+      marcarAtendido(contactId, 0);
+    }
     // [FUENTE DE VERDAD] La respuesta del upsert trae `new: true` cuando CREA el
     // contacto y `new: false` cuando lo ACTUALIZA (verificado en vivo). Antes se
     // inferia de la busqueda previa, que falla por el retraso de indexacion de

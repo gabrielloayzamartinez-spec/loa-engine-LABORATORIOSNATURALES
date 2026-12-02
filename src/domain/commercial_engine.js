@@ -64,8 +64,10 @@ export const COMMERCIAL_FIELD_IDS_BENAVIDES = getCommercialFieldIdsForSede({ sed
 export function evaluateCommercialTruth(ghlContact = {}, vContact = null, sedeActiva = '') {
   // ==========================================================================
   // [SEDE-SHIELD] Puerta única: un registro de otra sede se trata como inexistente.
+  // [OFICINA ACTUAL] La sede activa se evalúa contra cf_3590 (Oficina Actual),
+  // manteniendo cf_3451 (Oficina original de registro) como fallback.
   // ==========================================================================
-  const vContactSede = String(vContact?.cf_3451 || '').toUpperCase().trim();
+  const vContactSede = String(vContact?.cf_3590 || vContact?.cf_3451 || '').toUpperCase().trim();
   const sedeEsperada = String(sedeActiva || '').toUpperCase().replace(/[^A-Z]/g, '');
 
   let validVContact = vContact;
@@ -140,7 +142,8 @@ export function buildSanitizedCommercialFields(ghlContact = {}, vContact = null,
   // financiero de vTiger. El llamante ya recibió un WARN de resolución.
   let validVContact = vContact;
   if (validVContact) {
-    const vSede = String(validVContact.cf_3451 || '').toUpperCase().trim();
+    // [OFICINA ACTUAL] La pertenencia se rige por cf_3590 con fallback a cf_3451
+    const vSede = String(validVContact.cf_3590 || validVContact.cf_3451 || '').toUpperCase().trim();
     const pertenece = Boolean(sedeActiva) && vSede === sedeActiva;
 
     if (!pertenece) {

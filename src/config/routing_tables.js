@@ -124,8 +124,100 @@ export const SEDE_CUSTOM_FIELDS = {
     paginaUltimoChat: 'U42QkbUh6Qqwkuwx2oSS',
     canalUltimoChat: 'WJoc1QISwNNgOcVhgSrc'
   },
-  ROOSEVELT: null,
-  PIURA: null
+  ROOSEVELT: {
+    idAnuncio: 'EDnIvXrpoqkiyVg8xBHO',
+    adIdAlt: 'WxtlzTz3B5vAEijYOhW7',
+    tratamientoComprado: 'rNlnU2z3tEwUNph62WOR',
+    proveedor: 'XUqgxuqFtAcX2IE3F08l',
+    utmCampaign: 'oRUydqxXyYXohngcPRvh',
+    utmSource: 'BtI4dnVCc7UmACiz6pZd',
+    utmMedium: 'aF19WmuDLcalT0QaWKTf',
+    utmContent: 'NllNq6ieOHc2Od0fG6ow',
+    utmTerm: 'ivowq5pcoZwarCI3rAy6',
+    adsetId: 'wzq1z1P9gzIvSIkvy9Kl',
+    sedeAsignada: 'KBUlOyRjKdqcImITke04',
+    origenLead: 'ucL1d15KakFeVmhbTOE3',
+    tieneTelefono: 'BrOT8hmvMV08Dt9Gbplb',
+    ultimaInteraccion: 'n9usICc5Pk049unakBfx',
+    estadoComercial: 'm739AIOt9N68vnhpkhYR',
+    statusContacto: 'PMHRVK9NUX96VvaT7e2J',
+    fechaAsignacion: '5C96p3jmJGAfnfsMX7l5',
+    fechaCompra: 'V1VNQ86TrwZblGUtHApj',
+    fechaPrimeraCompra: 'tztTNshzPsgqn3Af9cZm',
+    fechaUltimaCompra: 'SXmwpIeONqVetiH8qh1U',
+    fechaUltimaFactura: '6nQANnyXaIZCfNGPepPT',
+    precioVenta: '5vgp7lQSQmlUIBoWFaA3',
+    numCompras: 'LBOlg2GtJpXoXpTWZL4t',
+    estadoCompraLista: 'fLuR1MmsoCqvNJdHn9Ho',
+    sedeTiendaCompra: 'KKh2nhNI5UJTuU8wjAHI',
+    anotacionesRedes: 'xJVvFQQbMrmTRmctBXtJ',
+    canalCaptacion: 'sxtuDddHtxozxIV8BbvU',
+    contactNo: 'YPVYFic5eDYHCTYiaxqC',
+    idCliente: 'DCKKghiLJxf1j8VDdEqw',
+    historialCompleto: 'ESJmvdSiyf52zv6wn2nH',
+    paginaUltimoChat: '0WWlMYJnfKbbWbpO8flN',
+    canalUltimoChat: '0u3WUXuNk9lYF1lTsET4'
+  },
+  PIURA: {
+    idAnuncio: 'KMrGfTMfEzT0fAY8lQwD',
+    adIdAlt: 'BD9toZveeIo6kbS5xxd9',
+    tratamientoComprado: 'GxZzHJNzrT6qH1q1mWcx',
+    proveedor: 'QxG9DCliGUcB5h5jMRjq',
+    utmCampaign: 'DGfLYqJrlNgF16T33Nxb',
+    utmSource: 'aKW5i7JR4XRtx1ApXPRQ',
+    utmMedium: 'KGCEx5i7zBYgRIGVOmTb',
+    utmContent: 'xtGpKpiwvko3zofRta6Y',
+    utmTerm: '8mrQev3s1BQ7hG6R5X74',
+    adsetId: 'W2H2paN2zM7i3rp5dN6G',
+    sedeAsignada: 'vraGzEs3y5rUou5YRarl',
+    origenLead: '447BH1pTVmLB9YEFHh5o',
+    tieneTelefono: 'EznP2kUQGm9agUpufvtW',
+    ultimaInteraccion: 'dfRGVzJuqEQPTSwolPRr',
+    estadoComercial: '6BsZGGtezrVxXmpATYQx',
+    statusContacto: 'wQpjrNyBFJlGG0g0nFrE',
+    fechaAsignacion: 'sCc41MBDsFvO4oUbCKSr',
+    fechaCompra: 'Chx9gPoZc2Ic8t9VlxEF',
+    fechaPrimeraCompra: '2sBBDboHomOZ8NBhAFZu',
+    fechaUltimaCompra: 'amkzVmU8355dLhOkVZmf',
+    fechaUltimaFactura: 'h6fBhqZrdwQudnjwZB7y',
+    precioVenta: 'B5RVSWwDl63MkIG0yw5M',
+    numCompras: 'zm1kBzn0jmFKFeAXokBF',
+    estadoCompraLista: 'f4psCwpEybrc3in6YfVn',
+    sedeTiendaCompra: 'miUGB926PE84NVWfSaxh',
+    anotacionesRedes: 'M32WXLLkOxe2FPZAvk3K',
+    canalCaptacion: 'a07aFbSn2NQ94QCKwqbW',
+    contactNo: 'au9RSRYnZ8WMWdZci6qb',
+    idCliente: 'hknMZOz0F3egUdUNoKFG',
+    historialCompleto: '6mr4k4ajoEcVLG8Qkeq8',
+    paginaUltimoChat: 'B7d83U0mXqoYbi1SfsLl',
+    canalUltimoChat: 'KxISnWlRRwquCDRpXTdG'
+  }
+};
+
+/**
+ * Campos de atribución visibles por sede (fuera de los 32 simétricos del contrato).
+ */
+export const SEDE_ATTRIBUTION_VISIBLE_FIELDS = {
+  PALACIOS: {
+    nombreAnuncio: '4qHLvPPMWACilzS7xB4L',
+    campanaMeta: 'o1oHM0HMuuBEbMWKTH4l',
+    conjuntoAnuncios: 'O5EbYKIDqoNmiqR7FfnY'
+  },
+  BENAVIDES: {
+    nombreAnuncio: '8doLaUlo0NUOKbrZikq3',
+    campanaMeta: 'ylnHdxuRvvqS4PQaIpVz',
+    conjuntoAnuncios: '6XWtxBkxSUoeehU2etfW'
+  },
+  ROOSEVELT: {
+    nombreAnuncio: 'V1PGOuI604HkpDiQIfUD',
+    campanaMeta: 'rYbXTDFp449S9G4BoELz',
+    conjuntoAnuncios: 'r1o3y3MFnyRyTDoBiMtS'
+  },
+  PIURA: {
+    nombreAnuncio: 'lSKrpqHqKf7BM9Xsf5RY',
+    campanaMeta: '337dRWgO1AxNMYV4Nri6',
+    conjuntoAnuncios: '6r0D0DOmbIHjrV2NVt0r'
+  }
 };
 
 // ------------------------------------------------------------------------------

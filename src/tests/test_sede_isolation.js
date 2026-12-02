@@ -54,6 +54,24 @@ assert.strictEqual(legitSede?.field_value, 'BENAVIDES', 'ERROR: No se inyectó l
 assert.strictEqual(legitContactNo?.field_value, 'CON487172', 'ERROR: No se inyectó CON487172');
 console.log('[PASS] Test 2 Pasado: vContact legítimo de Benavides inyectado con total precisión.');
 
+// Test 2.1: Sede-Shield reconoce cf_3590 (Oficina Actual) sobre cf_3451 histórica
+console.log('\nTest 2.1: Sede-Shield reconoce cf_3590 (Oficina Actual = BENAVIDES) con cf_3451 histórico = PALACIOS...');
+const vContactReasignado = {
+  id: '12x35435',
+  contact_no: 'CON6503',
+  cf_3451: 'PALACIOS', // Sede histórica original
+  cf_3590: 'BENAVIDES', // Oficina actual reasignada
+  spl_num_compras: '2',
+  cf_3392: '180.00',
+  createdtime: '2026-05-10 14:00:00'
+};
+const fieldsReasig = buildSanitizedCommercialFields(ghlContactBenavides, vContactReasignado, 'QXcNBK6XCgpQaZ81Z8pv');
+const reasigClienteId = fieldsReasig.find(f => f.id === COMMERCIAL_FIELD_IDS_BENAVIDES.ID_CLIENTE_VT);
+const reasigEstado = fieldsReasig.find(f => f.id === COMMERCIAL_FIELD_IDS_BENAVIDES.ESTADO_COMERCIAL);
+assert.strictEqual(reasigClienteId?.field_value, '12x35435', 'ERROR: No se preservó el ID del contacto reasignado');
+assert.strictEqual(reasigEstado?.field_value, 'CONVERTIDO', 'ERROR: No se reconoció como comprador en la oficina actual');
+console.log('[PASS] Test 2.1 Pasado: Contacto reasignado por cf_3590 reconocido legítimamente en Benavides.');
+
 // Test 3: Purga comercial cuando no hay match en vTiger
 console.log('\nTest 3: Lead sin compras en vTiger queda como SIN VENTA y purga fechas falsas...');
 const fieldsNoSale = buildSanitizedCommercialFields(ghlContactBenavides, null, 'QXcNBK6XCgpQaZ81Z8pv');

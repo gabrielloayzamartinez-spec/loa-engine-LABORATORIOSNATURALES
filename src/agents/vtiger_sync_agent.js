@@ -490,7 +490,12 @@ async function aplicarCambioEnGhl(vContact, phoneDigits) {
       // y `canal-form`, variantes LEGADAS que duplicaban la etiqueta canónica que
       // escribe el Nivel 1 (`canal-messenger` / `canal-forms`). Ahora se normaliza
       // con el contrato: una sola etiqueta de canal por contacto.
-      const canalVt = etiquetaCanal(vContact.cf_3507);
+      const existingLowerTags = (ghlContact.tags || []).map(t => String(t).trim().toLowerCase());
+      const canalVtRaw = etiquetaCanal(vContact.cf_3507);
+      // Preservar la distinción más específica de Nivel 1 ('canal-messenger-form') si vTiger trae genérico FORM/FB-MSGR.
+      const canalVt = (existingLowerTags.includes('canal-messenger-form') && (!canalVtRaw || canalVtRaw === 'canal-forms' || canalVtRaw === 'canal-messenger'))
+        ? 'canal-messenger-form'
+        : canalVtRaw;
       if (canalVt) newTagsSet.add(canalVt);
 
       // 4.2 Refuerzo de Etiquetas de Producto:

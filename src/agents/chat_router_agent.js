@@ -1,22 +1,23 @@
 import { GHL_CONFIG, FB_PAGE_ID_MAP, PAGE_TAG_MAP, PALACIOS_USERS, SEDES_GATEWAY, resolveSedeContext, getGhlHeaders, resolveSedeCustomFields } from '../config/index.js';
+import { SEDE_ATTRIBUTION_VISIBLE_FIELDS } from '../config/routing_tables.js';
 import { toProductTag, PRODUCT_TAGS, normalizeTreatment, normalizeTreatmentOrUnknown, UNKNOWN_TREATMENT } from '../domain/clinical_vocabulary.js';
-import { resolveChannelFromEvent, detectSystemMessage, esCanalPermitido } from '../utils/system_message_filter.js';
+import { resolveChannelFromEvent, detectSystemMessage, esCanalPermitido, extractMessengerFormSubmission } from '../utils/system_message_filter.js';
 import { getOwnerKeyByPageId, getPageMatrixEntry, getQueueTagByPageId, getSmartViewTagsByPageId, getProveedorTagByPageId } from '../config/page_matrix.js';
 import { resolveDefaultFormIdByPageId, resolveFormIdFieldId, resolveFormMetaById } from '../config/meta_forms.js';
 import { recordAuditEvent } from '../services/audit_logger.js';
 import { resolveCustomFieldIds } from '../services/dual_sync_service.js';
 import { resolverSedeCamposDinamicos } from '../services/ghl_fields_map.js';
 import { ghlFetch, GHL_HEADERS } from '../utils/ghl_http_client.js';
-import { analyzeSymptoms, extractShippingData, buildVtigerSource, buildOrigenDeContacto, resolveLeadProvider, resolveLeadSede, resolveLeadChannel, inferTreatmentFromCampaignOrUtm, isValidMetaAdId, isAdsetCandidate } from './nlp_symptom_engine.js';
-import { extraerAdIdDeMensaje, extraerAdIdDeMensajes, extraerPageIdDeMensaje, extraerPsidDeMensajes, resolverAdId } from '../services/ad_id_resolver.js';
+import { analyzeSymptoms, extractShippingData, buildVtigerSource, buildOrigenDeContacto, resolveLeadProvider, resolveExplicitProviderFromMetaText, resolveLeadSede, resolveLeadChannel, inferTreatmentFromCampaignOrUtm, isValidMetaAdId, isAdsetCandidate } from './nlp_symptom_engine.js';
+import { extraerAdIdDeMensaje, extraerAdIdDeMensajes, extraerPageIdDeMensaje, extraerPsidDeMensajes, extraerPsidDeContacto, resolverAdId } from '../services/ad_id_resolver.js';
 import { yaAtendido, marcarAtendido } from '../services/lead_activity_memory.js';
 import { isContextualDuplicate } from './fuzzy_matcher.js';
 import { findVTigerContact } from '../services/vtiger_api_service.js';
 import { learningBrain } from '../services/learning_brain.js';
 import { buildSanitizedCommercialFields, evaluateCommercialTruth } from '../domain/commercial_engine.js';
-import { etiquetaCanal, etiquetaProveedor, etiquetaSede, etiquetaPagina, aplicarContratoEtiquetas, canalVtigerDesdeTag, TAGS_ESTADO } from '../domain/ghl_tags.js';
+import { etiquetaCanal, etiquetaProveedor, etiquetaSede, etiquetaPagina, etiquetaProducto, aplicarContratoEtiquetas, canalVtigerDesdeTag, TAGS_ESTADO } from '../domain/ghl_tags.js';
 import { syncUnifiedPipelineOpportunity } from '../services/ghl_opportunity_service.js';
-import { getMetaAdDetails } from '../services/meta_api_service.js';
+import { getMetaAdDetails, getMetaFormDetails, findMetaLeadByPhoneForPage } from '../services/meta_api_service.js';
 
 const { apiKey, locationId } = GHL_CONFIG;
 
@@ -470,14 +471,20 @@ export async function routeChatByContact(contactId, isLive = false, isDryRun = f
     let contactRes = await fetchWithRetry(`https://services.leadconnectorhq.com/contacts/${contactId}`, { headers: activeHeaders }, 1, isLive);
 
     if (contactRes.status === 403 || contactRes.status === 404) {
-      const altLocId = activeLocationId === SEDES_GATEWAY.PALACIOS.ghl.locationId ? SEDES_GATEWAY.BENAVIDES.ghl.locationId : SEDES_GATEWAY.PALACIOS.ghl.locationId;
-      const altHeaders = getGhlHeaders({ locationId: altLocId });
-      const altRes = await fetchWithRetry(`https://services.leadconnectorhq.com/contacts/${contactId}`, { headers: altHeaders }, 1, isLive);
-      if (altRes.status === 200) {
-        contactRes = altRes;
-        activeLocationId = altLocId;
-        activeHeaders = altHeaders;
-        console.log(`[Agente 3] [MULTI-SEDE] Contacto ${contactId} resuelto en subcuenta ${activeLocationId}`);
+      const otrasSedes = Object.values(SEDES_GATEWAY).filter(
+        s => s?.ghl?.locationId && s?.ghl?.apiKey && s.ghl.locationId !== activeLocationId
+      );
+      for (const altSede of otrasSedes) {
+        const altLocId = altSede.ghl.locationId;
+        const altHeaders = getGhlHeaders({ locationId: altLocId });
+        const altRes = await fetchWithRetry(`https://services.leadconnectorhq.com/contacts/${contactId}`, { headers: altHeaders }, 1, isLive);
+        if (altRes.status === 200) {
+          contactRes = altRes;
+          activeLocationId = altLocId;
+          activeHeaders = altHeaders;
+          console.log(`[Agente 3] [MULTI-SEDE] Contacto ${contactId} resuelto en subcuenta ${altSede.sedeId} (${activeLocationId})`);
+          break;
+        }
       }
     }
 
@@ -494,15 +501,11 @@ export async function routeChatByContact(contactId, isLive = false, isDryRun = f
       activeHeaders = getGhlHeaders({ locationId: activeLocationId });
     }
 
-    // [SMS-ENVIADO — DIVORCIO DEL MOTOR] Si el contacto ya recibió su SMS (marcado
-    // con 'sms-enviado', etiqueta de una sola vida), el motor NO lo re-procesa.
-    // Evita saturar el motor con campañas masivas de SMS (5k+) y evita re-disparar
-    // el workflow de envío (que generaba SMS dobles/triples al re-tocar el contacto).
+    // Etiquetas actuales del contacto. No bloqueamos de forma ciega por 'sms-enviado':
+    // si hoy el contacto vuelve por Facebook (Messenger o Lead Ads), debe re-etiquetarse
+    // para las vistas inteligentes de redes sin borrar su etiqueta protegida 'sms-enviado'.
+    // Los mensajes reales de SMS / WSP se omiten más abajo según el transporte del chat (#L710).
     const contactTagsRaw = (contact.tags || []).map(t => String(t).toLowerCase());
-    if (contactTagsRaw.includes('sms-enviado')) {
-      console.log(`[Agente 3] [SMS-ENVIADO] ${contactId} ya tiene 'sms-enviado': se omite el ruteo (no re-procesar ni re-disparar SMS).`);
-      return 'UNCHANGED';
-    }
 
     // 2. Obtener la conversación del contacto
     const convUrl = `https://services.leadconnectorhq.com/conversations/search?locationId=${activeLocationId}&contactId=${contactId}`;
@@ -634,68 +637,62 @@ export async function routeChatByContact(contactId, isLive = false, isDryRun = f
       targetPageName = FB_PAGE_ID_MAP[targetPageId];
     }
 
-    // Fallback: Si no se determinó por mensaje de Facebook, verificar si el contacto ya tiene etiquetas de sede.
-    // El router etiqueta con slug a guiones ("bionatural-ultra"), asi que aqui se compara con la MISMA normalizacion.
+    // Fallback: Si no se determinó por mensaje de Facebook, verificar si el contacto ya tiene etiquetas pagina-* o slug de fanpage.
     if (!targetPageName) {
-      const tags = (contact.tags || []).map(t => String(t).toLowerCase());
-      const slugificar = s => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, '-');
-      for (const pName of Object.keys(PAGE_TAG_MAP)) {
-        if (tags.includes(slugificar(pName))) {
+      const tags = (contact.tags || []).map(t => String(t).toLowerCase().trim());
+      const slugificar = s => String(s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+      for (const [pId, pName] of Object.entries(FB_PAGE_ID_MAP)) {
+        const slug = slugificar(pName);
+        if (slug && (tags.includes(`pagina-${slug}`) || tags.includes(slug))) {
+          targetPageId = pId;
           targetPageName = pName;
           break;
         }
       }
-      // [FIX 27/11 — "revisar-ruteo" MASIVO EN MESSENGER SIN TELÉFONO]
-      // El nombre de página resuelto por ETIQUETA dejaba `targetPageId` en null.
-      // Después, `getPageMatrixEntry(null)` devolvía undefined y el contacto se
-      // marcaba "fanpage no mapeada" → revisar-ruteo, AUNQUE la página, el
-      // proveedor y el dueño fueran correctos. Era la causa del 60% de
-      // "revisar-ruteo" en los leads de Messenger (los que aún no dan teléfono).
-      // Se recupera el pageId desde el mapa inverso para que el resto de la lógica
-      // (matriz de páginas, proveedor, producto) trabaje con el ID real.
-      if (targetPageName) {
-        const idInverso = Object.keys(FB_PAGE_ID_MAP).find(
-          id => String(FB_PAGE_ID_MAP[id]).toLowerCase() === String(targetPageName).toLowerCase()
-        );
-        if (idInverso) targetPageId = idInverso;
-      }
     }
 
     // [PROCEDENCIA REAL vs CONTEXTO DE SUBCUENTA]
-    // ANTES: si no había evidencia de Meta, el router FABRICABA una fanpage
-    // ("Naturales BioNatural" / "Naturales Bio Corp"). Esa invención alimentaba
-    // al resolvedor de proveedor, así que un lead por SMS/Twilio quedaba
-    // atribuido a una fanpage de Facebook que nunca lo trajo (incidente del OTP).
-    // Ahora se distingue: hasRealFanpage = hay evidencia REAL (mensaje Meta o tag).
     let hasRealFanpage = Boolean(targetPageId || targetPageName);
 
-    // [FORMULARIO META — DETECCIÓN Y RESOLUCIÓN TEMPRANA (antes de los gates)]
-    // GHL nativo entrega el Lead Ads SIN pageId ni transporte Meta (transporte
-    // vacío), así que antes se descartaba en el gate "SIN-EVIDENCIA-META" sin
-    // etiquetar. Se detecta AQUÍ (texto "filled out your form" o tag form-id-*) y
-    // se resuelve su metadata (pageId/proveedor/padecimiento) desde META_FORMS.
-    const isAutoFormLead = /filled\s+out\s+your\s+form|complet[eé]\s+tu\s+formulario|llen[eé]\s+tu\s+formulario/i.test(
-      allMessages.map(m => m.body || '').join(' \n ')
-    ) || Boolean((contact.tags || []).some(t => /^form-id-/i.test(String(t))));
+    // [FORMULARIO META — DETECCIÓN Y RESOLUCIÓN TEMPRANA]
+    const msgrFormInfo = extractMessengerFormSubmission(allMessages);
+    const attrFormId = contact.lastAttributionSource?.formId
+      || contact.attributionSource?.formId
+      || (Array.isArray(contact.attributions) ? [...contact.attributions].reverse().find(a => a?.formId)?.formId : null);
+    const isAutoFormLead = msgrFormInfo.isFormMessage
+      || Boolean(attrFormId)
+      || Boolean((contact.tags || []).some(t => /^form-id-/i.test(String(t))));
 
     let formMeta = null;
+    const tagForm = (contact.tags || []).map(String).find(t => /^form-id-(\d+)$/i.test(t));
+    const formIdEarlyRaw = attrFormId
+      || (tagForm ? tagForm.replace(/^form-id-/i, '') : (msgrFormInfo.formId || ''));
     if (isAutoFormLead) {
-      const tagForm = (contact.tags || []).map(String).find(t => /^form-id-(\d+)$/i.test(t));
-      const textoForm = allMessages.map(m => m.body || '').join(' \n ');
-      const msgFormMatch = textoForm.match(/form[_\-\s]*id[:=\s]+(\d{10,20})/i);
-      const formIdRaw = tagForm ? tagForm.replace(/^form-id-/i, '') : (msgFormMatch ? msgFormMatch[1] : '');
-      formMeta = resolveFormMetaById(formIdRaw);
+      formMeta = resolveFormMetaById(formIdEarlyRaw);
+      if (!formMeta && formIdEarlyRaw) {
+        try {
+          const liveForm = await Promise.race([
+            getMetaFormDetails(formIdEarlyRaw, targetPageId),
+            new Promise(r => setTimeout(() => r(null), 1200))
+          ]);
+          if (liveForm) {
+            formMeta = {
+              pageId: liveForm.pageId || targetPageId || null,
+              pageName: liveForm.pageName || targetPageName || '',
+              formName: liveForm.formName || '',
+              padecimiento: inferTreatmentFromCampaignOrUtm(liveForm.formName || ''),
+              proveedor: null
+            };
+          }
+        } catch { /* no crítico */ }
+      }
       if (!formMeta && targetPageId) {
         formMeta = resolveFormMetaById(resolveDefaultFormIdByPageId(targetPageId));
       }
-      // [FIX 03/11] El formulario es la entrada MÁS RECIENTE: su página/proveedor
-      // mandan, aunque el lead tenga un mensaje de Messenger anterior de OTRA página.
-      // Antes solo se aplicaba si targetPageId estaba vacío, así que un lead que
-      // pasaba de Messenger (página A) a Forms (página B) conservaba la página A.
       if (formMeta) {
-        targetPageId = formMeta.pageId;
-        targetPageName = formMeta.pageName;
-        hasRealFanpage = true;
+        if (formMeta.pageId) targetPageId = formMeta.pageId;
+        if (formMeta.pageName) targetPageName = formMeta.pageName;
+        if (targetPageId || targetPageName) hasRealFanpage = true;
       }
     }
 
@@ -728,7 +725,13 @@ export async function routeChatByContact(contactId, isLive = false, isDryRun = f
       // PREMATURO. Se devuelve RETRY para que el radar lo reintente con la conversación
       // ya disponible, en vez de quemarlo como UNCHANGED sin etiquetas.
       if (allMessages.length === 0) {
-        // [FIX 2026-11-26 — RETRY ACOTADO, ANTI-BUCLE] Reintentar SOLO durante los
+        // Si ya pertenece a SMS/WSP y no tiene mensajes nuevos de Meta, omitir sin reintentos.
+        if (contactTagsRaw.includes('sms-enviado') || contactTagsRaw.some(t => t === 'canal-sms' || t === 'canal-whatsapp')) {
+          console.log(`[Agente 3] [CANAL-NO-META] ${contactId} sin mensajes Meta nuevos y marcado con SMS/WSP. Ruteo omitido.`);
+          ruteoConcluido = true;
+          return 'UNCHANGED';
+        }
+        // Reintentar SOLO durante los primeros 4 min de vida del contacto si aún no indexa Meta.
         // primeros 4 min de vida del contacto: es el margen real en que GHL indexa la
         // conversación. Pasado ese margen se cierra como salida definitiva. Con 10 min
         // + backoff de 90 s cada contacto se reintentaba ~7 veces y generaba el bucle
@@ -964,18 +967,18 @@ export async function routeChatByContact(contactId, isLive = false, isDryRun = f
     // [ATRIBUCION VISIBLE] Campos claros (Nombre del Anuncio / Campaña Meta / Conjunto).
     // Se resuelven POR NOMBRE (no estan en las tablas fijas por sede). Si aun no fueron
     // creados, la resolucion devuelve null y simplemente no se escriben (no es critico).
-    let NOMBRE_ANUNCIO_FIELD = null;
-    let CAMPANA_META_FIELD = null;
-    let CONJUNTO_ANUNCIOS_FIELD = null;
-    try {
-      // [FIX] getGhlHeaders espera un OBJETO { locationId }. Antes se le pasaba el string
-      // suelto: el destructuring dejaba locationId='' y resolvia un token VACIO, lo que
-      // provocaba HTTP 403 en toda sede distinta a la de fallback (BENAVIDES/ROOSEVELT/PIURA).
-      const atribucionIds = await resolveCustomFieldIds(activeLocationId, getGhlHeaders({ locationId: activeLocationId }));
-      NOMBRE_ANUNCIO_FIELD = atribucionIds.nombreAnuncio || null;
-      CAMPANA_META_FIELD = atribucionIds.campanaMeta || null;
-      CONJUNTO_ANUNCIOS_FIELD = atribucionIds.conjuntoAnuncios || null;
-    } catch { /* sin campos claros: se omite la escritura, no rompe el flujo */ }
+    const visFields = SEDE_ATTRIBUTION_VISIBLE_FIELDS[activeContext?.sedeId] || {};
+    let NOMBRE_ANUNCIO_FIELD = visFields.nombreAnuncio || null;
+    let CAMPANA_META_FIELD = visFields.campanaMeta || null;
+    let CONJUNTO_ANUNCIOS_FIELD = visFields.conjuntoAnuncios || null;
+    if (!NOMBRE_ANUNCIO_FIELD || !CAMPANA_META_FIELD || !CONJUNTO_ANUNCIOS_FIELD) {
+      try {
+        const atribucionIds = await resolveCustomFieldIds(activeLocationId, getGhlHeaders({ locationId: activeLocationId }));
+        NOMBRE_ANUNCIO_FIELD = NOMBRE_ANUNCIO_FIELD || atribucionIds.nombreAnuncio || null;
+        CAMPANA_META_FIELD = CAMPANA_META_FIELD || atribucionIds.campanaMeta || null;
+        CONJUNTO_ANUNCIOS_FIELD = CONJUNTO_ANUNCIOS_FIELD || atribucionIds.conjuntoAnuncios || null;
+      } catch { /* sin campos claros: se omite la escritura, no rompe el flujo */ }
+    }
 
     const existingCustomFields = contact.customFields || [];
     const rawCurrentAdId = existingCustomFields.find(f => (f.id === ID_ANUNCIO_FIELD || f.id === AD_ID_ALT_FIELD) && f.value)?.value;
@@ -1001,14 +1004,14 @@ export async function routeChatByContact(contactId, isLive = false, isDryRun = f
 
     // [EL RESPALDO CLAVE — SEGUNDO 0-1 DE AGENT 4]
     // Si GHL no trajo el referral en el mensaje, consultamos inmediatamente el almacén
-    // de respaldo capturado de Meta en Segundo 0 por PSID o por Fanpage reciente.
+    // de respaldo capturado de Meta en Segundo 0 por PSID (incluido pSid de GHL) o Fanpage.
     if (!latestAdId) {
-      const psidMsg = extraerPsidDeMensajes(allMessages);
+      const psidMsg = extraerPsidDeMensajes(allMessages) || extraerPsidDeContacto(contact);
       const resAd = resolverAdId({
         mensajes: allMessages,
         contacto: contact,
         adIdActual: currentAdId,
-        psid: psidMsg || contact.psid,
+        psid: psidMsg,
         pageId: targetPageId
       });
       if (resAd.adId) {
@@ -1083,22 +1086,20 @@ export async function routeChatByContact(contactId, isLive = false, isDryRun = f
     // para extraer teléfono/dirección y detectar formularios (más abajo).
     const textoRecienteNLP = allMessages.slice(0, 5).map(m => m.body || '').join(' \n ');
 
-    // [DETECCIÓN DE MENSAJE AUTOMÁTICO DE FORMULARIO DE META LEAD ADS]
-    // "Hello! I filled out your form and would like to know more about your business."
-    // [30/10] `isAutoFormLead` ya se resolvió ANTES de asignar dueño (ver arriba).
-    // Aquí solo se conserva la referencia para el resto del flujo (extracción de
-    // teléfono/nombre del formulario, inyección de form_id y etiquetado final).
-
-    let autoFormPhone = null;
-    let autoFormFullName = null;
-    if (isAutoFormLead) {
-      const phoneMatch = combinedText.match(/phone(?:\s*number)?\s*:\s*([^\r\n]+)/i);
+    // [DETECCIÓN DE MENSAJE AUTOMÁTICO DE FORMULARIO DE META (EN MESSENGER O LEAD ADS)]
+    // Usa el extractor unificado (`extractMessengerFormSubmission`) para inglés y español.
+    let autoFormPhone = msgrFormInfo.phone || null;
+    let autoFormFullName = msgrFormInfo.fullName || null;
+    if (isAutoFormLead && !autoFormPhone) {
+      const phoneMatch = combinedText.match(/(?:phone(?:\s*number)?|tel[eé]fono|n[uú]mero|celular)\s*:\s*([^\r\n]+)/i);
       if (phoneMatch) {
         const rawP = phoneMatch[1].replace(/\D/g, '');
         if (rawP.length === 10) autoFormPhone = `+1${rawP}`;
         else if (rawP.length === 11 && rawP.startsWith('1')) autoFormPhone = `+${rawP}`;
       }
-      const nameMatch = combinedText.match(/full\s*name\s*:\s*([^\r\n]+)/i);
+    }
+    if (isAutoFormLead && !autoFormFullName) {
+      const nameMatch = combinedText.match(/(?:full\s*name|nombre\s*completo)\s*:\s*([^\r\n]+)/i);
       if (nameMatch) {
         autoFormFullName = nameMatch[1].trim();
       }
@@ -1228,8 +1229,51 @@ export async function routeChatByContact(contactId, isLive = false, isDryRun = f
       // Continuar con NLP si vTiger no responde
     }
 
+    const FORM_ID_FIELD_ID = resolveFormIdFieldId({ sede: currentSedeName, locationId: activeLocationId });
+    const existingFormIdVal = FORM_ID_FIELD_ID
+      ? (existingCustomFields.find(f => f.id === FORM_ID_FIELD_ID && f.value)?.value || null)
+      : null;
+
+    let leadgenMatch = null;
     let targetAdId = latestAdId || currentAdId || null;
     let targetAdName = null;
+    let adCreativeFormId = null;
+
+    // Si viene de formulario (especialmente dentro de Messenger donde GHL deja adId/formId null)
+    // y ya tenemos teléfono + página, consultamos el índice de leads de Meta (por teléfono E.164).
+    if ((isAutoFormLead || msgrFormInfo.isFormMessage) && targetPageId && effectivePhone && (!targetAdId || !formIdEarlyRaw)) {
+      leadgenMatch = await Promise.race([
+        findMetaLeadByPhoneForPage({
+          pageId: targetPageId,
+          phone: effectivePhone,
+          formIdHint: formIdEarlyRaw || existingFormIdVal || null,
+          options: { sede: currentSedeName, pageId: targetPageId, locationId: activeLocationId }
+        }),
+        new Promise(r => setTimeout(() => r(null), 5000))
+      ]).catch(() => null);
+
+      if (leadgenMatch) {
+        if (!latestAdId && isValidMetaAdId(leadgenMatch.adId)) {
+          latestAdId = leadgenMatch.adId;
+          targetAdId = leadgenMatch.adId;
+        } else if (!targetAdId && isValidMetaAdId(leadgenMatch.adId)) {
+          targetAdId = leadgenMatch.adId;
+        }
+        latestCampaign = leadgenMatch.campaignName || latestCampaign;
+        latestAdSetName = leadgenMatch.adsetName || latestAdSetName;
+        targetAdName = leadgenMatch.adName || targetAdName;
+        if (!formMeta && leadgenMatch.formId) {
+          formMeta = resolveFormMetaById(leadgenMatch.formId) || {
+            pageId: targetPageId,
+            pageName: targetPageName || '',
+            formName: leadgenMatch.formName || '',
+            padecimiento: inferTreatmentFromCampaignOrUtm(leadgenMatch.formName || ''),
+            proveedor: null
+          };
+        }
+        console.log(`[Agente 3] [META-LEAD-MATCH] ${contactId}: form_id=${leadgenMatch.formId || 'N/A'} | ad_id=${leadgenMatch.adId || 'N/A'} (llave teléfono)`);
+      }
+    }
 
     if (targetAdId && isValidMetaAdId(targetAdId)) {
       const metaDetails = await Promise.race([
@@ -1238,18 +1282,21 @@ export async function routeChatByContact(contactId, isLive = false, isDryRun = f
           pageId: targetPageId,
           locationId: activeLocationId
         }),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('Meta API Timeout 1500ms')), 1500))
+        new Promise((_, reject) => setTimeout(() => reject(new Error('Meta API Timeout 3500ms')), 3500))
       ]).catch(err => {
         console.warn(`[Agente 3] [META-FAST-TIMEOUT] Meta Ad Details diferido para ${targetAdId}: ${err.message}`);
         return null;
       });
       if (metaDetails) {
         latestCampaign = metaDetails.campaignName || latestCampaign;
-        targetAdName = metaDetails.adName || metaDetails.creativeTitle;
+        targetAdName = metaDetails.adName || metaDetails.creativeTitle || targetAdName;
         if (metaDetails.adsetName) {
           latestAdSetName = metaDetails.adsetName;
         }
-        console.log(`[Agente 3] [META] UTMs Actualizados en vivo desde Meta: Campaña [${latestCampaign}], AdSet [${latestAdSetName}], Ad [${targetAdName}]`);
+        if (metaDetails.formId) {
+          adCreativeFormId = metaDetails.formId;
+        }
+        console.log(`[Agente 3] [META] UTMs Actualizados en vivo desde Meta: Campaña [${latestCampaign}], AdSet [${latestAdSetName}], Ad [${targetAdName}]${adCreativeFormId ? `, Form [${adCreativeFormId}]` : ''}`);
       }
     }
 
@@ -1367,13 +1414,15 @@ export async function routeChatByContact(contactId, isLive = false, isDryRun = f
       existingSource: contact.source
     });
 
-    // [31/10 — FORMULARIO META] La metadata del formulario (proveedor/padecimiento)
-    // es la fuente de verdad para leads de Lead Ads. GHL nativo no trae adset/
-    // campaña, así que sin este override el proveedor quedaría IN_HOUSE y el
-    // padecimiento "Desconocido" por error (ej. formulario Testosterona de ERNESTO).
+    // Override para Lead Ads cuando campaña/adset no especificaron proveedor o tratamiento
+    const hayProvEnCampanaActual = Boolean(
+      resolveExplicitProviderFromMetaText(`${latestCampaign || ''} ${latestAdSetName || ''} ${targetAdName || ''}`)
+    );
     if (isAutoFormLead && formMeta) {
-      if (formMeta.proveedor) targetProvider = formMeta.proveedor;
-      if (formMeta.padecimiento) targetTratamiento = normalizeTreatmentOrUnknown(formMeta.padecimiento);
+      if (formMeta.proveedor && !hayProvEnCampanaActual) targetProvider = formMeta.proveedor;
+      if (formMeta.padecimiento && !adsetInferredTreatment) {
+        targetTratamiento = normalizeTreatmentOrUnknown(formMeta.padecimiento);
+      }
     }
 
  // [AFINAMIENTO POR PROVEEDOR — SOLO SI LA PAGINA NO FUE CONFIRMADA]
@@ -1411,35 +1460,29 @@ export async function routeChatByContact(contactId, isLive = false, isDryRun = f
     // [30/10] Un formulario Lead Ads (isAutoFormLead) se marca explícitamente como
     // canal FORM, para que el origen SEDE-PROVEEDOR-CANAL-PADECIMIENTO no lo confunda
     // con Messenger.
+    const esTransporteFacebook = fbMessages.length > 0
+      || /facebook|messenger|\bfb\b|type_facebook/i.test(String(latestMessageTransport || ''));
+    const isMessengerForm = Boolean(
+      msgrFormInfo.isMessengerFormMsg
+      || ((isAutoFormLead || Boolean(leadgenMatch)) && esTransporteFacebook)
+      || (contactTagsRaw.includes('canal-messenger-form') && !contactTagsRaw.includes('canal-forms') && esTransporteFacebook)
+    );
+
     const targetChannel = resolveChannelFromEvent({
       type: latestMessageTransport,
       source: attrReciente?.sessionSource || '',
       campaignName: latestCampaign || targetAdName,
       isForm: isAutoFormLead,
+      isMessengerForm,
       hasMetaPage: hasRealFanpage
     });
 
     // [REGLA DEFINITIVA — 15/10] El motor SOLO opera canales META: FACEBOOK (Messenger
     // y formulario de Lead Ads) e INSTAGRAM (IG-DM). SMS, WhatsApp y Email los gestiona
-    // GHL nativamente (MONITOR SMS / workflows). Si el canal resuelto NO es META, se
-    // corta AQUÍ: no se asigna dueño.
+    // GHL nativamente: si el canal resuelto NO es META, se omite sin tocar dueño ni tags.
     if (!esCanalPermitido(targetChannel)) {
-      // [30/10 — REFUERZO WSP] WhatsApp sigue SIN DUEÑO (gobernanza), pero se le
-      // inyecta la etiqueta de canal 'cola-wsp' para que las Smart Views puedan
-      // segmentarlo y el equipo reforzarlo, sin que el motor asigne asesor ni
-      // interfiera con el workflow nativo de GHL.
-      if (targetChannel === 'WHATSAPP') {
-        try {
-          await fetchWithRetry(`https://services.leadconnectorhq.com/contacts/${contactId}/tags`, {
-            method: 'POST',
-            headers: activeHeaders,
-            body: JSON.stringify({ tags: ['canal-whatsapp'] })
-          }, 1, isLive);
-        } catch (err) {
-          console.warn(`[Agente 3] [WSP-TAG] No se pudo etiquetar WSP en ${contactId}: ${err.message}`);
-        }
-      }
-      console.log(`[Agente 3] [CANAL-NO-META] ${contactId} es ${targetChannel}: lo gestiona GHL (workflow nativo). Ruteo omitido (no se asigna dueño).`);
+      console.log(`[Agente 3] [CANAL-NO-META] ${contactId} es ${targetChannel}: lo gestiona GHL (workflow nativo). Ruteo omitido.`);
+      ruteoConcluido = true;
       return 'UNCHANGED';
     }
 
@@ -1448,18 +1491,14 @@ export async function routeChatByContact(contactId, isLive = false, isDryRun = f
     //  la trazabilidad de cada componente + el flag 'completo'.)
     const origenContacto = buildOrigenDeContacto({
       pageId: targetPageId,
-      pageName: targetPageName,
+      pageName: hasRealFanpage ? targetPageName : '',
       campaignName: latestCampaign || targetAdName,
       adsetName: latestAdSetName,
       adName: targetAdName,
       channel: targetChannel,
       treatment: targetTratamiento || 'General',
-      // [FIX 28/10] SEDE y PROVEEDOR ya resueltos por el router con la fuente
-      // AUTORITATIVA: la sede hermética de la subcuenta y el proveedor de PAGE_MATRIX
-      // (el MISMO que decide el dueño). Así el ORIGEN coincide con la asignación y no
-      // se recalcula con prioridad por nombre de campaña/adset (orígenes contradictorios).
       sede: currentSedeName,
-      proveedor: getPageMatrixEntry(targetPageId)?.proveedor || targetProvider
+      proveedor: targetProvider
     });
     const vtigerSource = origenContacto.origen;
     if (!origenContacto.completo) {
@@ -1587,12 +1626,9 @@ export async function routeChatByContact(contactId, isLive = false, isDryRun = f
     // antes estaba dentro de `if (targetPageId)` y un chat sin página resuelta quedaba
     // SIN canal (no entraba a ninguna vista aunque fuera legítimo).
     const canalTag = (() => {
-      if (isAutoFormLead) return 'canal-forms';
-      // [AUDITORÍA 27/11 — CONTRATO ÚNICO] Se usa el normalizador canónico en lugar
-      // de una cadena de `includes()` local: el mismo criterio que N2 y el que usan
-      // las Smart Views. Un transporte desconocido cae a Messenger (canal de origen
-      // del motor) en vez de quedar sin etiqueta.
-      return etiquetaCanal(latestMessageTransport) || 'canal-messenger';
+      if (isMessengerForm || targetChannel === 'FB-MSGR-FORM') return 'canal-messenger-form';
+      if (isAutoFormLead || targetChannel === 'FORM') return 'canal-forms';
+      return etiquetaCanal(targetChannel) || etiquetaCanal(latestMessageTransport) || 'canal-messenger';
     })();
     for (const t of Array.from(newTagsSet)) {
       if (t.startsWith('canal-') && t !== canalTag) {
@@ -1607,22 +1643,9 @@ export async function routeChatByContact(contactId, isLive = false, isDryRun = f
     }
     newTagsSet.add(canalTag);
 
-    if (targetPageId) {
-      // [FIX 2026-11-26 — PROVEEDOR POR CAMPAÑA] La página NO basta para saber el
-      // proveedor: 'Naturales BioNatural' (566501466542620) corre a la vez las campañas
-      // 'Ernesto - PALACIOS - Messenger' y 'INHOUSE - Naturales BioNatural'. Se prioriza
-      // el proveedor resuelto por campaña/adset (resolveLeadProvider, que detecta
-      // INHOUSE/ERNESTO/CLICK2RING en el nombre) y la página queda como respaldo.
+    if (targetPageId || (hasRealFanpage && targetPageName)) {
       const provCampana = targetProvider ? etiquetaProveedor(targetProvider) : null;
-      const smartViewTags = getSmartViewTagsByPageId(targetPageId);
-      // [PURGA DE PROVEEDOR] Un lead solo tiene UN proveedor activo: si reingresa
-      // por otro proveedor/canal, se elimina el prov-* anterior para que el mismo
-      // contacto no aparezca en varias vistas de proveedor a la vez (trabajo ordenado).
-      // [DECISIÓN 2026-11-26 — MANDATO: "BASEMONOS SOLO EN LAS PÁGINAS"]
-      // El proveedor manda por la PÁGINA (page_matrix, verificado contra el gasto real
-      // de Meta: 'Naturales BioNatural' solo gasta en la campaña de Ernesto). La campaña
-      // queda como RESPALDO únicamente para páginas no mapeadas.
-      const targetProv = getProveedorTagByPageId(targetPageId) || provCampana;
+      const targetProv = provCampana || (targetPageId ? getProveedorTagByPageId(targetPageId) : null);
       if (targetProv) {
         for (const t of Array.from(newTagsSet)) {
           if (t.startsWith('prov-') && t !== targetProv) {
@@ -1635,31 +1658,13 @@ export async function routeChatByContact(contactId, isLive = false, isDryRun = f
             tagsToRemove.push(t);
           }
         }
-        // [FIX 2026-11-26] El proveedor resuelto (campaña > página) SIEMPRE debe quedar
-        // escrito: antes solo se "purgaban" los demás, y si el proveedor de la campaña
-        // (p.ej. IN_HOUSE) difería del de la página (ERNESTO) el contacto terminaba
-        // sin ningún prov-*.
         newTagsSet.add(targetProv);
       }
-      for (const svTag of smartViewTags) {
-        // El prov-* lo decide targetProv (campaña > página): si se añadiera aquí el
-        // proveedor de la PÁGINA, un lead de la campaña Inhouse sobre Naturales
-        // BioNatural quedaría con dos proveedores. Solo se añade la sede y, si hay
-        // proveedor de campaña, se respeta ese.
-        if (typeof svTag === 'string' && svTag.startsWith('prov-')) {
-          if (targetProv) continue;
-        }
-        newTagsSet.add(svTag);
-      }
-      // [ETIQUETA POR NOMBRE DE PÁGINA — 2026-11-19] El lead puede saltar de una
-      // página a otra: se conserva SOLO el último nombre de página (se purgan las
-      // anteriores) para que la vista de chat refleje el ÚLTIMO canal/página activo.
-      const pageEntry = getPageMatrixEntry(targetPageId);
-      if (pageEntry?.pageName) {
-        const pageSlug = String(pageEntry.pageName).toLowerCase().normalize('NFD')
-          .replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
-        if (pageSlug) {
-          const targetPaginaTag = `pagina-${pageSlug}`;
+      const pageEntry = targetPageId ? getPageMatrixEntry(targetPageId) : null;
+      const nombrePaginaFinal = pageEntry?.pageName || (hasRealFanpage ? targetPageName : '');
+      if (nombrePaginaFinal) {
+        const targetPaginaTag = etiquetaPagina(nombrePaginaFinal);
+        if (targetPaginaTag) {
           for (const t of Array.from(newTagsSet)) {
             if (t.startsWith('pagina-') && t !== targetPaginaTag) {
               newTagsSet.delete(t);
@@ -1674,9 +1679,6 @@ export async function routeChatByContact(contactId, isLive = false, isDryRun = f
           newTagsSet.add(targetPaginaTag);
         }
       }
-    } else if (currentSedeName) {
-      const sedeTagFallback = etiquetaSede(currentSedeName);
-      if (sedeTagFallback) newTagsSet.add(sedeTagFallback);
     }
 
     // [HERMETISMO DE SEDES] Purga quirúrgica de etiquetas de sedes ajenas
@@ -1776,7 +1778,10 @@ export async function routeChatByContact(contactId, isLive = false, isDryRun = f
     // formulario nuevo (que aún no tienen cf_2572) también lo llevan lleno.
     // [FIX 2026-11-26] El CF "Proveedor" prioriza el proveedor resuelto por campaña
     // (resolveLeadProvider) porque una misma página puede correr Ernesto e Inhouse.
-    if (PROVEEDOR_FIELD && targetPageId) customFieldsToUpdate.push({ id: PROVEEDOR_FIELD, key: 'contact.proveedor', field_value: targetProvider || getPageMatrixEntry(targetPageId)?.proveedor || '' });
+    if (PROVEEDOR_FIELD && (targetProvider || targetPageId)) {
+      const provCfVal = targetProvider || getPageMatrixEntry(targetPageId)?.proveedor || '';
+      if (provCfVal) customFieldsToUpdate.push({ id: PROVEEDOR_FIELD, key: 'contact.proveedor', field_value: provCfVal });
+    }
     if (ORIGEN_LEAD_FIELD && vtigerSource) customFieldsToUpdate.push({ id: ORIGEN_LEAD_FIELD, key: 'contact.origen_lead', field_value: vtigerSource });
     // Canal Captación con el MISMO vocabulario que vTiger (FB-MSGR / FORM / ...),
     // para que N1 y N2 no describan el mismo canal con valores distintos.
@@ -1789,24 +1794,34 @@ export async function routeChatByContact(contactId, isLive = false, isDryRun = f
     // [ULTIMO CHAT] Página y canal del último contacto (para conteo por página/canal en Smart Lists).
     if (PAGINA_ULTIMO_CHAT_FIELD && targetPageName) customFieldsToUpdate.push({ id: PAGINA_ULTIMO_CHAT_FIELD, key: 'contact.pagina_ultimo_chat', field_value: targetPageName });
     if (CANAL_ULTIMO_CHAT_FIELD) {
-      // [FIX ÚLTIMO CANAL — 2026-11-25] Valor humano-legible para la vista de chat:
-      // 'Facebook' (Messenger), 'Forms', 'WhatsApp', 'SMS'. Antes escribía 'messenger'
-      // (minúscula) y el filtro por 'Facebook' no matcheaba.
-      const canalHumano = { 'canal-messenger': 'Facebook', 'canal-forms': 'Forms', 'canal-whatsapp': 'WhatsApp', 'canal-sms': 'SMS', 'canal-instagram': 'Instagram' };
+      // [FIX ÚLTIMO CANAL] Valor humano-legible para la vista de chat:
+      // 'Facebook' (Messenger), 'Messenger Form', 'Forms', 'WhatsApp', 'SMS'.
+      const canalHumano = {
+        'canal-messenger': 'Facebook',
+        'canal-messenger-form': 'Messenger Form',
+        'canal-forms': 'Forms',
+        'canal-whatsapp': 'WhatsApp',
+        'canal-sms': 'SMS',
+        'canal-instagram': 'Instagram'
+      };
       customFieldsToUpdate.push({ id: CANAL_ULTIMO_CHAT_FIELD, key: 'contact.canal_ultimo_chat', field_value: (canalHumano[canalTag] || targetChannel || 'Facebook') });
     }
 
-    // Extracción de Form ID e inyección en custom field id_form_clipo
-    let targetFormId = null;
-    const allKnownTags = [...(contact.tags || []), ...Array.from(newTagsSet)];
-    for (const t of allKnownTags) {
-      const m = String(t).match(/^form-id-(\d+)$/i);
-      if (m) {
-        targetFormId = m[1];
-        break;
+    // Extracción de Form ID e inyección en custom field id_form_clipo (KPI de formularios)
+    let targetFormId = attrFormId
+      ? String(attrFormId).trim()
+      : (leadgenMatch?.formId || adCreativeFormId || msgrFormInfo.formId || existingFormIdVal || null);
+    if (!targetFormId) {
+      const allKnownTags = [...(contact.tags || []), ...Array.from(newTagsSet)];
+      for (const t of allKnownTags) {
+        const m = String(t).match(/^form-id-(\d+)$/i);
+        if (m) {
+          targetFormId = m[1];
+          break;
+        }
       }
     }
-    if (!targetFormId && isAutoFormLead) {
+    if (!targetFormId && (isAutoFormLead || isMessengerForm)) {
       const msgFormMatch = combinedText.match(/form[_\-\s]*id[:=\s]+(\d{10,20})/i);
       if (msgFormMatch) {
         targetFormId = msgFormMatch[1];
@@ -1815,7 +1830,6 @@ export async function routeChatByContact(contactId, isLive = false, isDryRun = f
         targetFormId = resolveDefaultFormIdByPageId(targetPageId);
       }
     }
-    const FORM_ID_FIELD_ID = resolveFormIdFieldId({ sede: currentSedeName, locationId: activeLocationId });
     if (FORM_ID_FIELD_ID && targetFormId) {
       customFieldsToUpdate.push({ id: FORM_ID_FIELD_ID, key: 'contact.id_form_clipo', field_value: String(targetFormId) });
     }
@@ -1899,62 +1913,8 @@ export async function routeChatByContact(contactId, isLive = false, isDryRun = f
       }
     }
 
-    // [DIRECTIVA ESTRICTA PARA LEADS DE FORMULARIO META]
-    // Cuando el contacto proviene de un formulario automatizado de Meta ("Hello! I filled out your form..."):
-    // Debe portar las etiquetas que AMARRAN su vista de trabajo separada y ordenada:
-    // 1. 'cola-forms'                     → CANAL (formulario, sin dueño)
-    // 2. 'form-id-<formId>'               → identidad del formulario
-    // 3. El slug de la fanpage (ej: 'laboratorios-naturales-bio')
-    // 4. 'producto-<padecimiento>'        → PADECIMIENTO (gastro/diabetes/potencia)
-    // 5. 'prov-<proveedor>'               → PROVEEDOR (ernesto/in-house/click2ring)
-    // 6. 'sede-<sede>'                    → SEDE
-    // Cualquier otra etiqueta adicional se purga activamente.
-    if (isAutoFormLead) {
-      // [FIX 2026-11-26 — P15 AUDITORÍA] La página del formulario debe salir de la
-      // MATRIZ por page_id real (targetPageId), NO de `targetPageName`, que cae al
-      // nombre por defecto de la sede cuando el FB_PAGE_ID_MAP no conoce la página.
-      // Ese defecto metía leads de 'BioNatural Salud' en la vista de 'Naturales
-      // BioNatural' (18 casos medidos: pagina-naturales-bionatural + prov-in-house).
-      const pageSlug = (getPageMatrixEntry(targetPageId)?.pageName || targetPageName || 'Laboratorios Naturales BIO')
-        .toLowerCase()
-        .normalize('NFD')
-        .replace(/[\u0300-\u036f]/g, '')
-        .replace(/[^a-z0-9]+/g, '-')
-        .replace(/^-+|-+$/g, '');
-
-      const proveedorTag = getProveedorTagByPageId(targetPageId);
-
-      const exactFormTags = new Set([
-        'canal-forms',
-        targetFormId ? `form-id-${targetFormId}` : null,
-        // [FIX 2026-11-26 — P13 AUDITORÍA] La etiqueta de página debe llevar el
-        // prefijo `pagina-` (igual que los chats de Messenger). Antes se guardaba el
-        // slug crudo ('laboratorios-naturales-bio') y la vista por `pagina-*` no lo
-        // encontraba: los formularios quedaban fuera de la vista de su página.
-        `pagina-${pageSlug}`,
-        activeProductTag,
-        proveedorTag,
-        currentSedeTag
-      ].filter(Boolean));
-
-      for (const t of Array.from(newTagsSet)) {
-        if (!exactFormTags.has(t)) {
-          newTagsSet.delete(t);
-          if ((contact.tags || []).includes(t)) {
-            tagsToRemove.push(t);
-          }
-        }
-      }
-      for (const t of (contact.tags || [])) {
-        const trimmed = String(t).trim();
-        if (!exactFormTags.has(trimmed) && !tagsToRemove.includes(trimmed)) {
-          tagsToRemove.push(trimmed);
-        }
-      }
-      for (const reqTag of exactFormTags) {
-        newTagsSet.add(reqTag);
-      }
-    }
+    // El etiquetado final para formularios y Messenger sigue el contrato único de 4 familias
+    // en aplicarContratoEtiquetas() (prov-*, pagina-*, canal-*, producto-*), sin form-id-* ni sede-*.
 
     // SINCRONIZACION DE PIPELINE (Orquestacion LOA)
     // [FIX 2026-11-26 — NIVEL 1 LEAN / AHORRO DE CUOTA] El pipeline (oportunidad
@@ -1980,18 +1940,21 @@ export async function routeChatByContact(contactId, isLive = false, isDryRun = f
     }
 
  // G. CONSTRUIR PAYLOAD ATÓMICO (1 SOLO PUT)
-    // [CONTRATO ÚNICO DE ETIQUETAS — 27/11] El equipo de redes trabaja SOLO con
-    // `prov-*` y `pagina-*`. Todo lo demás que se acumuló (cola-*, canal-*, sede-*,
-    // producto-*, revisar-ruteo, facebook-messenger, meta-ads, sin-telefono…) se
-    // retira aquí, sin importar qué rama lo haya agregado antes.
-    // [REGLA DE ORO] El proveedor sale de la PÁGINA (matriz). Si la campaña/anuncio
-    // lo resolvió antes, ese manda; si no, se usa el proveedor declarado de la página.
-    // Sin este respaldo, un chat sin campaña quedaba con página pero SIN proveedor.
+    // [VISTAS OPTIMIZADAS FACEBOOK — USER MIXTO] Solo se emiten las 4 familias de
+    // etiquetas (prov-*, pagina-*, canal-*, producto-*) + protegidas (sms-enviado, alertas).
+    // No se usan sede-*, form-id-*, compro, lead-caliente, etc. (todo vive en CFs).
+    const protectedAgregar = [];
+    if (duplicateCount > 1) protectedAgregar.push('alerta-duplicado-clic');
+    if (isDoubleAdEntry) protectedAgregar.push('doble-ingreso-publicitario', 'alerta-reingreso-pauta');
+
     const proveedorDeLaPagina = getPageMatrixEntry(targetPageId)?.proveedor || null;
     const contrato = aplicarContratoEtiquetas({
-      actuales: Array.from(newTagsSet),
+      actuales: Array.isArray(contact.tags) ? contact.tags : [],
       proveedor: etiquetaProveedor(targetProvider || proveedorDeLaPagina || ''),
-      pagina: etiquetaPagina(targetPageName)
+      pagina: hasRealFanpage ? etiquetaPagina(targetPageName) : null,
+      canal: canalTag || null,
+      producto: activeProductTag || null,
+      agregar: protectedAgregar
     });
 
     const updatePayload = {
@@ -2000,9 +1963,8 @@ export async function routeChatByContact(contactId, isLive = false, isDryRun = f
       customFields: customFieldsToUpdate
     };
 
-    // [BANDEJA GENERAL — 2026-11-25] Se disuelve la asignación de dueño: todo cae en
-    // la bandeja general y se ordena SOLO por etiquetas (prov-*/canal-*/producto-*).
-    // Se fuerza assignedTo a null para quitar cualquier dueño anterior.
+    // [USER MIXTO — BANDEJA GENERAL] Sin asignación por usuario para Facebook:
+    // todo cae en bandeja general con assignedTo = null para Smart Views.
     updatePayload.assignedTo = null;
 
  // INYECCIÓN AUTOMÁTICA DE "GENERAL INFO" (ESTRICTO USA)
@@ -2070,19 +2032,15 @@ export async function routeChatByContact(contactId, isLive = false, isDryRun = f
     // Ahora: solo hay "cambio" si el contacto AÚN tiene dueño (se limpia UNA vez).
     const isSameAdvisor = !contact.assignedTo;
     const isSameSource = contact.source === vtigerSource;
-    const currentTags = (contact.tags || []).map(t => String(t).trim());
-    const tagsChanged = newTagsSet.size !== currentTags.length || Array.from(newTagsSet).some(t => !currentTags.includes(t)) || tagsToRemove.length > 0;
+    const currentTags = (contact.tags || []).map(t => String(t).trim()).filter(Boolean);
+    const currentTagsLower = new Set(currentTags.map(t => t.toLowerCase()));
+    const targetTagsLower = new Set((contrato.tags || []).map(t => t.toLowerCase()));
+    const tagsToPurgeLive = contrato.removidas.filter(t => currentTagsLower.has(String(t).toLowerCase()));
+    const tagsChanged =
+      currentTagsLower.size !== targetTagsLower.size ||
+      Array.from(targetTagsLower).some(t => !currentTagsLower.has(t)) ||
+      tagsToPurgeLive.length > 0;
     const currentCFs = contact.customFields || [];
-
- // EJECUTAR PURGA DE ETIQUETAS FALSAS EN GHL (API V2)
-    if (tagsToRemove.length > 0) {
-      console.log(`[Agente 3] [CLEANUP] Purgando etiquetas huérfanas de ${contactId}: ${tagsToRemove.join(', ')}`);
-      await fetchWithRetry(`https://services.leadconnectorhq.com/contacts/${contactId}/tags`, {
-        method: 'DELETE',
-        headers: activeHeaders,
-        body: JSON.stringify({ tags: tagsToRemove })
-      }, 1, isLive);
-    }
 
     const CRITICAL_CF_IDS = [
       ...Object.values(sedeFields),
@@ -2136,25 +2094,34 @@ export async function routeChatByContact(contactId, isLive = false, isDryRun = f
     }
 
     if (isDryRun) {
-      // [LABORATORIO N1] En simulación se devuelve el payload calculado para poder
-      // auditarlo en local (qué etiquetas entrarían/saldrían, qué CF se escribirían,
-      // a quién se asignaría) SIN tocar GHL.
       console.log(`[Agente 3] [DRY-RUN] Simulacion completada para ${contactId}. Cambios que se habrian inyectado:`);
       console.log(JSON.stringify(updatePayload, null, 2));
       return {
         dryRun: true,
         contactId,
+        sede: currentSedeName,
         payload: updatePayload,
+        tags: contrato.tags,
+        removidas: tagsToPurgeLive,
         asesor: targetAdvisorName || null,
         origen: vtigerSource || null,
         canal: canalTag || null,
-        pagina: targetPageName || null,
-        proveedor: targetProvider || null,
-        revisarRuteo: Boolean(routingReviewReason),
-        motivoRevision: routingReviewReason || null,
+        pagina: hasRealFanpage ? (targetPageName || null) : null,
+        proveedor: targetProvider || proveedorDeLaPagina || null,
         adId: targetAdId || null,
+        formId: targetFormId || null,
         tratamiento: targetTratamiento || null
       };
+    }
+
+    // PURGA EN VIVO DE ETIQUETAS OBSOLETAS O REASIGNADAS (NUNCA en Dry-Run ni sin cambios)
+    if (tagsToPurgeLive.length > 0) {
+      console.log(`[Agente 3] [CLEANUP] Purgando/reasignando etiquetas de ${contactId}: ${tagsToPurgeLive.join(', ')}`);
+      await fetchWithRetry(`https://services.leadconnectorhq.com/contacts/${contactId}/tags`, {
+        method: 'DELETE',
+        headers: activeHeaders,
+        body: JSON.stringify({ tags: tagsToPurgeLive })
+      }, 1, isLive);
     }
 
     const updateRes = await fetchWithRetry(`https://services.leadconnectorhq.com/contacts/${contactId}`, {
@@ -2341,22 +2308,23 @@ let lastSyncCheck = Date.now() - 60000; // Buscar desde hace 1 minuto
 
 export async function runChatRouterPoller() {
   try {
-    const targetPalaciosLoc = SEDES_GATEWAY.PALACIOS.ghl.locationId;
-    const targetPalaciosHeaders = getGhlHeaders({ locationId: targetPalaciosLoc });
-    const convUrl = `https://services.leadconnectorhq.com/conversations/search?locationId=${targetPalaciosLoc}&limit=20`;
-    const res = await fetchWithRetry(convUrl, { headers: targetPalaciosHeaders });
-    
-    if (res.status !== 200) return;
-    
-    const data = await res.json();
-    const conversations = data.conversations || [];
-    
-    for (const conv of conversations) {
-      if (!conv.contactId) continue;
-      const lastProc = processedTimestamps.get(conv.contactId) || 0;
-      if (Date.now() - lastProc > 60000) { // 60 segundos de debounce por contacto
-        processedTimestamps.set(conv.contactId, Date.now());
-        routeChatByContact(conv.contactId, false, false, { locationId: targetPalaciosLoc, headers: targetPalaciosHeaders }).catch(err => console.error(err));
+    const sedes = Object.values(SEDES_GATEWAY).filter(s => s?.isActive && !s?.isPaused && s?.isConfigured);
+    for (const s of sedes) {
+      const locId = s.ghl.locationId;
+      const locHeaders = getGhlHeaders({ locationId: locId });
+      const convUrl = `https://services.leadconnectorhq.com/conversations/search?locationId=${locId}&limit=20`;
+      const res = await fetchWithRetry(convUrl, { headers: locHeaders });
+      if (res.status !== 200) continue;
+
+      const data = await res.json();
+      const conversations = data.conversations || [];
+      for (const conv of conversations) {
+        if (!conv.contactId) continue;
+        const lastProc = processedTimestamps.get(conv.contactId) || 0;
+        if (Date.now() - lastProc > 60000) {
+          processedTimestamps.set(conv.contactId, Date.now());
+          routeChatByContact(conv.contactId, false, false, { locationId: locId, headers: locHeaders }).catch(err => console.error(err));
+        }
       }
     }
   } catch (error) {

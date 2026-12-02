@@ -379,6 +379,23 @@ export function resolveLeadChannel({ campaignName = '', formId = null, isForm = 
 /**
  * 3. Determina el Proveedor Publicitario Oficial conforme a Campaña y Matriz de Fanpages
  */
+/**
+ * Extrae proveedor explícito desde texto de campaña / conjunto / anuncio Meta.
+ * Retorna null si no se declara ningún proveedor explícito.
+ */
+export function resolveExplicitProviderFromMetaText(text = '') {
+  const txt = String(text || '').toUpperCase();
+  if (!txt) return null;
+  if (/IN[\s_-]*HOUSE|IN[\s_-]*HO\b/.test(txt)) return 'IN_HOUSE';
+  if (/EN[\s_-]*CASA[\s_-]*G/.test(txt)) return 'EN CASA G';
+  if (/ERNESTO|\bDAVID\b/.test(txt)) return 'ERNESTO';
+  if (/CLIC?K?2RING|C[EÉ]SAR|PIKALEX|PIKALES/.test(txt)) return 'CLICK2RING';
+  if (/UP[\s_-]*IDEAS/.test(txt)) return 'UP_IDEAS';
+  if (/ENZO/.test(txt)) return 'ENZO';
+  if (/DIURNAY/.test(txt)) return 'DIURNAY';
+  return null;
+}
+
 export function resolveLeadProvider({
   pageId = '',
   pageName = '',
@@ -388,31 +405,14 @@ export function resolveLeadProvider({
   isPaidAd = true,
   existingSource = ''
 } = {}) {
-  const combinedMetaText = `${campaignName} ${adsetName} ${adName} ${existingSource}`.toUpperCase();
+  // Prioridad fresca: solo campaña / conjunto / anuncio actuales (NUNCA existingSource viejo)
+  const freshExplicit = resolveExplicitProviderFromMetaText(`${campaignName} ${adsetName} ${adName}`);
+  if (freshExplicit) return freshExplicit;
+
   const cleanPageName = (pageName || '').toUpperCase();
   const cleanPageId = String(pageId || '').trim();
 
-  // 1. Detección explícita a nivel NOMBRE DE CAMPAÑA / CONJUNTO / ANUNCIO
-  if (/IN[\s_-]*HOUSE|IN[\s_-]*HO\b/i.test(combinedMetaText)) {
-    return 'IN_HOUSE';
-  }
-  if (/ERNESTO/i.test(combinedMetaText)) {
-    return 'ERNESTO';
-  }
-  if (/CLIC?K?2RING|C[EÉ]SAR|PIKALEX|PIKALES/i.test(combinedMetaText)) {
-    return 'CLICK2RING';
-  }
-  if (/UP[\s_-]*IDEAS/i.test(combinedMetaText)) {
-    return 'UP_IDEAS';
-  }
-  if (/ENZO/i.test(combinedMetaText)) {
-    return 'ENZO';
-  }
-  if (/DIURNAY/i.test(combinedMetaText)) {
-    return 'DIURNAY';
-  }
-
-  // 2. Mapeo Oficial por FANPAGE (FUENTE ÚNICA: page_matrix.js)
+  // 2. Mapeo Oficial por FANPAGE (FUENTE DE RESPALDO: page_matrix.js)
   const provPorPageId = getProveedorByPageId(cleanPageId);
   if (provPorPageId) return provPorPageId;
 
@@ -422,9 +422,13 @@ export function resolveLeadProvider({
   if (cleanPageName.includes('LABORATORIOS NATURALES BIO')) return 'IN_HOUSE';
   if (cleanPageName === 'BIO NATURAL' || cleanPageName.includes('NATURAL BIO BENAVIDES') || cleanPageName.includes('BIO NATURAL BENAVIDES')) return 'CLICK2RING';
   if (cleanPageName.includes('BIO CORP')) return 'ERNESTO';
-  if (cleanPageName.includes('FUERZA')) return 'REDES 2 BENAVIDES';
+  if (cleanPageName.includes('FUERZA')) return 'IN_HOUSE';
 
-  // 4. Fallback solo para tráfico no clasificado sin fanpage mapeada
+  // 3b. Solo si no hubo campaña NI página conocida, mirar el origen histórico
+  const oldExplicit = resolveExplicitProviderFromMetaText(existingSource);
+  if (oldExplicit) return oldExplicit;
+
+  // 4. Fallback solo para tráfico no clasificado sin fanpage ni campaña mapeada
   return isPaidAd ? 'CLICK2RING' : 'IN_HOUSE';
 }
 

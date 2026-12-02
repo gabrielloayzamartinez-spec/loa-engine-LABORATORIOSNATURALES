@@ -2,21 +2,17 @@
  * ==============================================================================
  * CONTRATO ÚNICO DE ETIQUETAS DE GHL — FUENTE DE VERDAD PARA N1 Y N2
  * ==============================================================================
- * [DECISIÓN DEL NEGOCIO — 27/11/2026]
- * El equipo de redes trabaja con DOS dimensiones y nada más:
+ * [VISTAS DE CHATS OPTIMIZADAS — MULTI-PÁGINA / MULTI-PROVEEDOR POR SEDE]
+ * Para las vistas inteligentes de Facebook (USER MIXTO, assignedTo = null), el
+ * contacto porta exactamente UNA etiqueta activa por cada una de las 4 dimensiones:
  *
- *     prov-<proveedor>     ·     pagina-<nombre-de-pagina>
+ *   prov-<proveedor> · pagina-<nombre-de-pagina> · canal-<canal> · producto-<padecimiento>
  *
- * Todo lo demás que el sistema venía escribiendo es RUIDO y se elimina:
- *   cola-* · canal-* · sede-* · producto-* · revisar-ruteo · vtiger* ·
- *   facebook-messenger · meta-ads · sin-telefono · no-compro · lead-caliente …
- *
- * MOTIVO: las etiquetas se construían en CINCO lugares con vocabularios distintos.
- * Medido en producción: 8 contactos con `canal-forms` + `canal-form` a la vez, 11 con
- * `canal-messenger` + `canal-fb-msgr`, 294 con `vtiger` + `vtiger-sincronizado`, y
- * vistas de chat que parpadeaban porque cada proceso escribía su propia variante.
- *
- * REGLA: solo `prov-*` y `pagina-*` (una de cada una). El resto se retira.
+ * Además se conservan únicamente las etiquetas operativas protegidas (`sms-enviado`,
+ * `alerta-reingreso-pauta`, `doble-ingreso-publicitario`, workflows GHL, etc.).
+ * Todo lo demás (`sede-*`, `form-id-*`, `cola-*`, `vtiger*`, `revisar-ruteo`,
+ * `facebook-messenger`, `meta-ads`, `compro`, `no-compro`, `lead-caliente`…) es
+ * ruido de vista y se retira (esos datos viven en los Custom Fields).
  * ==============================================================================
  */
 
@@ -54,6 +50,7 @@ export const ESTADO_DEPURADO = new Set(Object.values(TAGS_ESTADO));
  * Se pueden ampliar por entorno con GHL_TAGS_PROTEGIDAS=a,b,c
  */
 const PROTEGIDAS_POR_DEFECTO = [
+  'sms-enviado',
   'alerta-duplicado-clic',
   'alerta-duplicado-crm',
   'doble-ingreso-publicitario',
@@ -81,6 +78,7 @@ const PROVEEDORES_POR_DEFECTO = [
   'ernesto',
   'in-house',
   'click2ring',
+  'click2ring-tiktok',
   'en-casa-g',
   'redes-2-benavides',
   'enzo',
@@ -97,6 +95,14 @@ export const PROVEEDORES_VALIDOS = new Set([
     .filter(Boolean)
 ]);
 
+/** Devuelve la etiqueta canónica `producto-*` solo si la etiqueta ya es canónica. */
+function productoCanonico(tag) {
+  const t = String(tag || '').trim().toLowerCase();
+  if (!t.startsWith('producto-')) return null;
+  const canon = toProductTag(t);
+  return canon && t === canon ? canon : null;
+}
+
 /**
  * ¿Esta etiqueta pertenece al contrato (se conserva) o es basura (se retira)?
  * @param {string} tag
@@ -110,6 +116,8 @@ export function esEtiquetaDelContrato(tag) {
     // Solo los proveedores que existen de verdad (matriz + vTiger).
     return PROVEEDORES_VALIDOS.has(t.slice(5));
   }
+  if (CANALES_VALIDOS.includes(t)) return true;
+  if (productoCanonico(t)) return true;
   if (TAGS_PROTEGIDAS.has(t)) return true;
   return false;
 }
@@ -138,6 +146,7 @@ export function etiquetaPagina(nombrePagina) {
  */
 export const CANALES_VALIDOS = [
   'canal-messenger',
+  'canal-messenger-form',
   'canal-forms',
   'canal-whatsapp',
   'canal-sms',
@@ -151,6 +160,9 @@ const CANAL_POR_VTIGER = {
   'FB-MESSENGER': 'canal-messenger',
   'MESSENGER': 'canal-messenger',
   'MSGR': 'canal-messenger',
+  'FB-MSGR-FORM': 'canal-messenger-form',
+  'MSGR-FORM': 'canal-messenger-form',
+  'MESSENGER-FORM': 'canal-messenger-form',
   'FORM': 'canal-forms',
   'FORMS': 'canal-forms',
   'FORMULARIO': 'canal-forms',
@@ -168,6 +180,8 @@ const CANAL_POR_TRANSPORTE = {
   'messenger': 'canal-messenger',
   'facebook': 'canal-messenger',
   'facebook-messenger': 'canal-messenger',
+  'messenger-form': 'canal-messenger-form',
+  'fb-msgr-form': 'canal-messenger-form',
   'instagram': 'canal-instagram',
   'ig': 'canal-instagram',
   'whatsapp': 'canal-whatsapp',
@@ -263,6 +277,7 @@ export function etiquetaProducto(tratamiento) {
 /** Etiqueta canónica -> vocabulario CRUDO que usa vTiger en `cf_3507`. */
 const VTIGER_POR_CANAL = {
   'canal-messenger': 'FB-MSGR',
+  'canal-messenger-form': 'FB-MSGR-FORM',
   'canal-forms': 'FORM',
   'canal-whatsapp': 'WHATSAPP',
   'canal-sms': 'SMS',
@@ -289,53 +304,97 @@ export function canalVtigerDesdeTag(tagOrigen) {
 /**
  * Aplica el contrato a un conjunto de etiquetas: retira ruido y variantes
  * legadas, y garantiza que solo exista UNA etiqueta por familia (canal,
- * proveedor, sede, producto) cuando el llamador declara la ganadora.
- *
- * No borra etiquetas que no gestiona (por ejemplo `lead-caliente`,
- * `revisar-ruteo`, `form-id-*` o las de facturación).
+ * proveedor, pagina, producto) cuando el llamador declara la ganadora.
+ * Preserva las etiquetas operativas en TAGS_PROTEGIDAS (incl. sms-enviado).
+ * No conserva sede-*, form-id-*, cola-*, ni estados comerciales (viven en CFs).
  *
  * @param {object} params
  * @param {string[]} params.actuales etiquetas que ya tiene el contacto
  * @param {string|null} [params.canal] etiqueta canónica ganadora
  * @param {string|null} [params.proveedor] etiqueta canónica ganadora
- * @param {string|null} [params.sede] etiqueta canónica ganadora
+ * @param {string|null} [params.pagina] etiqueta canónica ganadora
  * @param {string|null} [params.producto] etiqueta canónica ganadora
  * @param {string[]} [params.agregar] etiquetas extra a añadir
  * @returns {{tags: string[], removidas: string[]}}
  */
-export function aplicarContratoEtiquetas({ actuales = [], proveedor = null, pagina = null, agregar = [] } = {}) {
+export function aplicarContratoEtiquetas({
+  actuales = [],
+  proveedor = null,
+  pagina = null,
+  canal = null,
+  producto = null,
+  agregar = []
+} = {}) {
   const removidas = [];
   const set = new Set();
 
-  // 1. Solo sobrevive lo que pertenece al contrato: prov-* y pagina-* (y el estado
-  //    comercial que administra el Nivel 2). Todo lo demás se retira y se audita.
+  const ganadorProv = proveedor ? etiquetaProveedor(proveedor) : null;
+  const ganadorPag = pagina
+    ? etiquetaPagina(String(pagina).trim().replace(/^pagina-/i, '')) || String(pagina).trim().toLowerCase()
+    : null;
+  const ganadorCanal = canal ? etiquetaCanal(canal) : null;
+  const ganadorProd = producto ? etiquetaProducto(producto) : null;
+
+  // 1. Solo sobrevive lo que pertenece al contrato: prov-*, pagina-*, canal-*, producto-*
+  //    y TAGS_PROTEGIDAS. Cuando se declara una ganadora para la familia, se reasigna
+  //    reemplazando cualquier etiqueta previa de esa misma familia.
   for (const raw of [...(actuales || []), ...(agregar || [])]) {
     const t = String(raw || '').trim();
     if (!t) continue;
     const low = t.toLowerCase();
 
     if (low.startsWith('prov-')) {
-      if (proveedor && low !== String(proveedor).toLowerCase()) { removidas.push(t); continue; }
+      if (ganadorProv) {
+        if (low !== ganadorProv) { removidas.push(t); continue; }
+        set.add(low);
+        continue;
+      }
+      if (!PROVEEDORES_VALIDOS.has(low.slice(5))) { removidas.push(t); continue; }
       set.add(low);
       continue;
     }
+
     if (low.startsWith('pagina-')) {
-      if (pagina && low !== String(pagina).toLowerCase()) { removidas.push(t); continue; }
-      set.add(low);
+      if (ganadorPag && low !== ganadorPag) { removidas.push(t); continue; }
+      if (/^pagina-[a-z0-9-]+$/.test(low)) { set.add(low); continue; }
+      removidas.push(t);
       continue;
     }
+
+    if (low.startsWith('canal-')) {
+      if (CANALES_VALIDOS.includes(low)) {
+        if (ganadorCanal && low !== ganadorCanal) { removidas.push(t); continue; }
+        set.add(low);
+        continue;
+      }
+      // Variantes legadas (canal-form, canal-fb-msgr, canal-wsp...) se retiran
+      removidas.push(t);
+      continue;
+    }
+
+    if (low.startsWith('producto-')) {
+      const canon = productoCanonico(low);
+      if (!canon) {
+        // Alias legados (producto-tetosterona) o basura se retiran
+        removidas.push(t);
+        continue;
+      }
+      if (ganadorProd && canon !== ganadorProd) { removidas.push(t); continue; }
+      set.add(canon);
+      continue;
+    }
+
     if (TAGS_PROTEGIDAS.has(low)) { set.add(low); continue; }
 
-    // Cualquier otra etiqueta (cola-*, canal-*, sede-*, producto-*, vtiger*,
-    // revisar-ruteo, facebook-messenger, meta-ads, sin-telefono…) es basura.
+    // Cualquier otra etiqueta (cola-*, sede-*, form-id-*, vtiger*, revisar-ruteo,
+    // facebook-messenger, meta-ads, sin-telefono, compro, no-compro, lead-caliente…) es basura.
     removidas.push(t);
   }
 
-  if (proveedor) set.add(String(proveedor).toLowerCase());
-  if (pagina) set.add(String(pagina).toLowerCase());
-
-  // [DEPURACIÓN 27/11] Las etiquetas de estado ya no se conservan: el bloque de
-  // coherencia compro/prospecto dejó de tener sentido. El estado vive en el CF.
+  if (ganadorProv) set.add(ganadorProv);
+  if (ganadorPag) set.add(ganadorPag);
+  if (ganadorCanal) set.add(ganadorCanal);
+  if (ganadorProd) set.add(ganadorProd);
 
   return { tags: [...set], removidas: [...new Set(removidas)] };
 }

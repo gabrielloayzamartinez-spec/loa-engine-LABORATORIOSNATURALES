@@ -15,15 +15,20 @@
  * ==============================================================================
  */
 
-import { META_CONFIG, SEDES_GATEWAY, getMetaConfigBySede } from '../config/index.js';
-import { getMetaCandidateTokens } from '../services/meta_api_service.js';
-import { getSedeByPageId } from '../config/page_matrix.js';
-import { resolveFormIdFieldId, NOMBRE_FIELD_FORM_ID } from '../config/meta_forms.js';
+import { META_CONFIG, SEDES_GATEWAY, getMetaConfigBySede, resolveSedeCustomFields } from '../config/index.js';
+import { SEDE_ATTRIBUTION_VISIBLE_FIELDS } from '../config/routing_tables.js';
+import { getMetaCandidateTokens, getMetaAdDetails, getMetaPageAccessToken, getMetaFormDetails } from '../services/meta_api_service.js';
+import { recordMetaLeadPhoneMatch } from './meta_referral_store.js';
+import { getSedeByPageId, getPageMatrixEntry } from '../config/page_matrix.js';
+import { resolveFormIdFieldId, resolveFormMetaById, NOMBRE_FIELD_FORM_ID } from '../config/meta_forms.js';
 import { normalizeToE164 } from '../utils/geo_phone_sanitizer.js';
 import { fetchConTimeout } from '../utils/http_timeout.js';
 import { ghlFetch } from '../utils/ghl_http_client.js';
 import { recordAuditEvent } from './audit_logger.js';
-import { findContactByPhone, isCentralConfigured } from './dual_sync_service.js';
+import { findContactByPhone, isCentralConfigured, resolveCustomFieldIds } from './dual_sync_service.js';
+import { aplicarContratoEtiquetas, etiquetaProveedor, etiquetaPagina, etiquetaProducto } from '../domain/ghl_tags.js';
+import { inferTreatmentFromCampaignOrUtm, resolveLeadProvider, resolveExplicitProviderFromMetaText, buildOrigenDeContacto } from '../agents/nlp_symptom_engine.js';
+import { normalizeTreatmentOrUnknown } from '../domain/clinical_vocabulary.js';
 
 // ──────────────────────────────────────────────────────────────────────────────
 // 1. LECTURA DEL DETALLE DEL LEAD EN GRAPH API (App Maestra)
@@ -35,25 +40,13 @@ import { findContactByPhone, isCentralConfigured } from './dual_sync_service.js'
 export async function consultarLeadgenDetalle(leadgenId, pageId) {
   try {
     const apiVersion = META_CONFIG.graphApiVersion || 'v20.0';
-    const sedeMeta = getMetaConfigBySede({ pageId });
-    const systemToken = sedeMeta?.accessToken || getMetaCandidateTokens({ pageId })[0] || SEDES_GATEWAY.PALACIOS?.meta?.accessToken || '';
-    if (!systemToken) {
-      console.warn(`[Leadgen] Sin token de sistema para page ${pageId}`);
+    const pageToken = await getMetaPageAccessToken(pageId);
+    if (!pageToken) {
+      console.warn(`[Leadgen] No se pudo obtener page token para ${pageId}`);
       return null;
     }
 
-    // Token de la página (necesario para leer el lead de esa página).
-    const tokenUrl = `https://graph.facebook.com/${apiVersion}/${pageId}?fields=access_token&access_token=${systemToken}`;
-    const tokenRes = await fetchConTimeout(tokenUrl);
-    if (!tokenRes.ok) {
-      console.warn(`[Leadgen] No se pudo obtener page token para ${pageId}: HTTP ${tokenRes.status}`);
-      return null;
-    }
-    const tokenData = await tokenRes.json();
-    const pageToken = tokenData.access_token;
-    if (!pageToken) return null;
-
-    const url = `https://graph.facebook.com/${apiVersion}/${leadgenId}?fields=id,created_time,field_data,form_id,ad_id,adset_id&access_token=${pageToken}`;
+    const url = `https://graph.facebook.com/${apiVersion}/${leadgenId}?fields=id,created_time,field_data,form_id,ad_id,ad_name,adset_id,adset_name,campaign_id,campaign_name&access_token=${encodeURIComponent(pageToken)}`;
     const res = await fetchConTimeout(url);
     if (!res.ok) {
       console.warn(`[Leadgen] Detalle de lead ${leadgenId}: HTTP ${res.status}`);
@@ -72,10 +65,13 @@ export async function consultarLeadgenDetalle(leadgenId, pageId) {
 /** field_data viene como [{name, values:[...]}, ...]. Se busca el teléfono. */
 export function extraerTelefono(fieldData = []) {
   const candidatos = [
-    'phone_number', 'phone', 'tel', 'telefono', 'mobile', 'phone_number_2'
+    'phone_number', 'phone', 'tel', 'telefono', 'numero_de_telefono', 'mobile', 'celular', 'phone_number_2'
   ];
   for (const f of fieldData) {
-    const name = String(f?.name || '').toLowerCase();
+    const name = String(f?.name || '')
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '');
     if (candidatos.includes(name) || name.includes('phone') || name.includes('telefono')) {
       const raw = Array.isArray(f?.values) ? f.values[0] : f?.values;
       const phone = normalizeToE164(raw);
@@ -97,11 +93,15 @@ export function extraerNombre(fieldData = []) {
   let firstName = '';
   let lastName = '';
   for (const f of fieldData) {
-    const name = String(f?.name || '').toLowerCase().trim();
+    const name = String(f?.name || '')
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .trim();
     const raw = Array.isArray(f?.values) ? f.values[0] : (f?.values || '');
     const val = String(raw || '').trim();
     if (!val) continue;
-    if (name === 'full_name' || name === 'nombre_completo' || name === 'nombre') {
+    if (name === 'full_name' || name === 'nombre_completo' || name === 'nombre_y_apellidos' || name === 'nombre') {
       fullName = val;
     } else if (name === 'first_name' || name === 'primer_nombre') {
       firstName = val;
@@ -187,17 +187,23 @@ async function vincularEnSede(locationId, headers, phone, datos, sedeName) {
   }
 
   const customFields = [];
-  const tagsNuevas = ['meta-ads', 'lead-ad', 'form'];
 
-  // form_id: se inyecta en el custom field oficial "id form clipo" y en etiqueta
+  // form_id: se inyecta en el custom field oficial "id form clipo" (no como etiqueta extra)
   if (datos.formId) {
-    tagsNuevas.push(`form-id-${datos.formId}`);
     const idCampo = await resolverCampoFormId(locationId, headers, sedeName);
     if (idCampo) customFields.push({ id: idCampo, field_value: datos.formId });
   }
 
-  // Atribución de anuncio (Ad ID y Adset ID)
-  const sedeCf = SEDES_GATEWAY[sedeName]?.customFields;
+  // Atribución de anuncio y chat fresco desde Meta (resuelve las 4 sedes incl. Roosevelt y Piura)
+  const sedeCf = resolveSedeCustomFields({ sede: sedeName, locationId });
+  const visCf = SEDE_ATTRIBUTION_VISIBLE_FIELDS[String(sedeName || '').toUpperCase()] || {};
+  let atribucionIds = {};
+  if (!visCf.nombreAnuncio || !visCf.campanaMeta || !visCf.conjuntoAnuncios) {
+    try {
+      atribucionIds = await resolveCustomFieldIds(locationId, headers);
+    } catch { /* no crítico */ }
+  }
+
   if (datos.adId) {
     if (sedeCf?.idAnuncio) customFields.push({ id: sedeCf.idAnuncio, field_value: datos.adId });
     if (sedeCf?.adIdAlt) customFields.push({ id: sedeCf.adIdAlt, field_value: datos.adId });
@@ -205,21 +211,45 @@ async function vincularEnSede(locationId, headers, phone, datos, sedeName) {
       customFields.push({ id: FIELD_META_AD_ID, field_value: datos.adId });
     }
   }
-  if (datos.adgroupId && sedeCf?.adsetId) {
-    customFields.push({ id: sedeCf.adsetId, field_value: datos.adgroupId });
-  }
+  const adsetVal = datos.adsetName || datos.adgroupId;
+  if (adsetVal && sedeCf?.adsetId) customFields.push({ id: sedeCf.adsetId, field_value: adsetVal });
+  if (sedeCf?.utmSource) customFields.push({ id: sedeCf.utmSource, field_value: 'facebook' });
+  if (sedeCf?.utmMedium) customFields.push({ id: sedeCf.utmMedium, field_value: 'lead_ad' });
+  if (datos.campaignName && sedeCf?.utmCampaign) customFields.push({ id: sedeCf.utmCampaign, field_value: datos.campaignName });
+  if (datos.adName && sedeCf?.utmContent) customFields.push({ id: sedeCf.utmContent, field_value: datos.adName });
+  if (adsetVal && sedeCf?.utmTerm) customFields.push({ id: sedeCf.utmTerm, field_value: adsetVal });
 
-  // Si el contacto ya existe en GHL, actualizamos con merge no destructivo
+  const cfNombreAnuncio = visCf.nombreAnuncio || atribucionIds?.nombreAnuncio;
+  const cfCampanaMeta = visCf.campanaMeta || atribucionIds?.campanaMeta;
+  const cfConjuntoAnuncios = visCf.conjuntoAnuncios || atribucionIds?.conjuntoAnuncios;
+  if (datos.adName && cfNombreAnuncio) customFields.push({ id: cfNombreAnuncio, field_value: datos.adName });
+  if (datos.campaignName && cfCampanaMeta) customFields.push({ id: cfCampanaMeta, field_value: datos.campaignName });
+  if (adsetVal && cfConjuntoAnuncios) customFields.push({ id: cfConjuntoAnuncios, field_value: adsetVal });
+
+  if (datos.tratamiento && sedeCf?.tratamientoComprado) customFields.push({ id: sedeCf.tratamientoComprado, field_value: datos.tratamiento });
+  if (datos.proveedor && sedeCf?.proveedor) customFields.push({ id: sedeCf.proveedor, field_value: datos.proveedor });
+  if (sedeName !== 'Central' && sedeCf?.sedeAsignada) customFields.push({ id: sedeCf.sedeAsignada, field_value: sedeName });
+  const yaEsMsgrForm = (existente?.tags || []).some(t => String(t).trim().toLowerCase() === 'canal-messenger-form');
+  const canalGanadorTag = yaEsMsgrForm ? 'canal-messenger-form' : 'canal-forms';
+  if (sedeCf?.canalCaptacion) customFields.push({ id: sedeCf.canalCaptacion, field_value: canalGanadorTag === 'canal-messenger-form' ? 'FB-MSGR-FORM' : 'FORM' });
+  if (sedeCf?.canalUltimoChat) customFields.push({ id: sedeCf.canalUltimoChat, field_value: canalGanadorTag === 'canal-messenger-form' ? 'Messenger Form' : 'Forms' });
+  if (datos.pageName && sedeCf?.paginaUltimoChat) customFields.push({ id: sedeCf.paginaUltimoChat, field_value: datos.pageName });
+  if (datos.origenLead && sedeCf?.origenLead) customFields.push({ id: sedeCf.origenLead, field_value: datos.origenLead });
+  if (sedeCf?.tieneTelefono) customFields.push({ id: sedeCf.tieneTelefono, field_value: 'Sí' });
+  if (sedeCf?.ultimaInteraccion) customFields.push({ id: sedeCf.ultimaInteraccion, field_value: new Date().toISOString().split('T')[0] });
+
+  const contrato = aplicarContratoEtiquetas({
+    actuales: existente?.tags || [],
+    proveedor: datos.proveedor ? etiquetaProveedor(datos.proveedor) : null,
+    pagina: datos.pageName ? etiquetaPagina(datos.pageName) : null,
+    canal: canalGanadorTag,
+    producto: datos.tratamiento ? etiquetaProducto(datos.tratamiento) : null
+  });
+
+  // Si el contacto ya existe en GHL, actualizamos con contrato limpio (conservando sms-enviado)
   if (existente?.id) {
-    const body = {};
+    const body = { tags: contrato.tags };
     if (customFields.length) body.customFields = customFields;
-
-    // [NO DESTRUCTIVO] Solo se añaden tags nuevos (merge), nunca se pisan los existentes.
-    const tagsActuales = new Set((existente.tags || []).map(t => String(t).trim()));
-    for (const t of tagsNuevas) tagsActuales.add(t);
-    body.tags = [...tagsActuales];
-
-    if (!Object.keys(body).length) return existente.id;
 
     try {
       await ghlFetch(`https://services.leadconnectorhq.com/contacts/${existente.id}`, {
@@ -236,7 +266,7 @@ async function vincularEnSede(locationId, headers, phone, datos, sedeName) {
   const createPayload = {
     locationId,
     phone,
-    tags: tagsNuevas,
+    tags: contrato.tags,
     customFields
   };
   if (datos.fullName) createPayload.name = datos.fullName;
@@ -324,13 +354,94 @@ async function procesarLeadDetalle(detalle, pageId, leadgenId = '') {
     return { ok: false, reason: 'sede sin credenciales' };
   }
 
+  // Enriquecer desde Meta App en vivo (ad_id y nombre de form si no está catalogado)
+  const formMeta = formId ? resolveFormMetaById(formId) : null;
+  const [adDetails, formDetails] = await Promise.all([
+    adId
+      ? Promise.race([
+          getMetaAdDetails(adId, { pageId, sede: sedeName }),
+          new Promise(r => setTimeout(() => r(null), 1500))
+        ]).catch(() => null)
+      : null,
+    (!formMeta && formId)
+      ? Promise.race([
+          getMetaFormDetails(formId, pageId),
+          new Promise(r => setTimeout(() => r(null), 1500))
+        ]).catch(() => null)
+      : null
+  ]);
+
+  const pageEntry = getPageMatrixEntry(pageId);
+  const pageName = formMeta?.pageName || formDetails?.pageName || pageEntry?.pageName || '';
+  const campaignName = adDetails?.campaignName || detalle.campaign_name || '';
+  const adsetName = adDetails?.adsetName || detalle.adset_name || '';
+  const adName = adDetails?.adName || detalle.ad_name || '';
+
+  // Registrar el match por teléfono E.164 en Segundo 0 para cruce instantáneo desde Messenger
+  recordMetaLeadPhoneMatch({
+    pageId,
+    phone,
+    leadId: leadgenId || detalle.id || null,
+    formId,
+    formName: formDetails?.formName || null,
+    adId,
+    adName,
+    adsetId: adgroupId || null,
+    adsetName,
+    campaignId: adDetails?.campaignId || detalle.campaign_id || null,
+    campaignName,
+    createdTime: detalle.created_time || null
+  });
+
+  // Proveedor: Campaña/AdSet de Meta > Catálogo Form > Página (permite multi-proveedor por página)
+  const proveedor =
+    resolveExplicitProviderFromMetaText(`${campaignName} ${adsetName} ${adName}`) ||
+    formMeta?.proveedor ||
+    pageEntry?.proveedor ||
+    resolveLeadProvider({ pageId, pageName, isPaidAd: true });
+
+  const rawTratamiento =
+    inferTreatmentFromCampaignOrUtm(adsetName) ||
+    formMeta?.padecimiento ||
+    inferTreatmentFromCampaignOrUtm(formDetails?.formName) ||
+    inferTreatmentFromCampaignOrUtm(adName) ||
+    inferTreatmentFromCampaignOrUtm(campaignName) ||
+    '';
+  const tratamiento = normalizeTreatmentOrUnknown(rawTratamiento);
+  const origenObj = buildOrigenDeContacto({
+    pageId,
+    pageName,
+    campaignName,
+    adsetName,
+    adName,
+    channel: 'FORM',
+    treatment: tratamiento,
+    sede: sedeName,
+    proveedor
+  });
+
   const headers = {
     Authorization: `Bearer ${sedeCfg.ghl.apiKey}`,
     Version: '2021-07-28',
     'Content-Type': 'application/json',
     Accept: 'application/json'
   };
-  const datos = { formId, adId, adgroupId, pageId, fullName, firstName, lastName };
+  const datos = {
+    formId,
+    adId,
+    adgroupId,
+    pageId,
+    pageName,
+    campaignName,
+    adsetName,
+    adName,
+    proveedor,
+    tratamiento,
+    origenLead: origenObj.origen,
+    fullName,
+    firstName,
+    lastName
+  };
 
   // Sede operativa.
   const contactId = await vincularEnSede(sedeCfg.ghl.locationId, headers, phone, datos, sedeName);
@@ -390,7 +501,7 @@ export async function backfillLeadgen({ formId, pageId, limit = 100, cursor = nu
     const pageToken = tokenData.access_token;
     if (!pageToken) return { ok: false, reason: 'sin page token' };
 
-    const url = `https://graph.facebook.com/${apiVersion}/${formId}/leads?fields=id,created_time,field_data,form_id,ad_id,adset_id&limit=${limit}${cursor ? `&after=${cursor}` : ''}&access_token=${pageToken}`;
+    const url = `https://graph.facebook.com/${apiVersion}/${formId}/leads?fields=id,created_time,field_data,form_id,ad_id,ad_name,adset_id,adset_name,campaign_id,campaign_name&limit=${limit}${cursor ? `&after=${cursor}` : ''}&access_token=${pageToken}`;
     const res = await fetchConTimeout(url);
     if (!res.ok) {
       const err = await res.text().catch(() => '');

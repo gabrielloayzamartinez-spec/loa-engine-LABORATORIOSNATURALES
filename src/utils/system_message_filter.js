@@ -1,3 +1,5 @@
+import { normalizeToE164 } from './geo_phone_sanitizer.js';
+
 /**
  * ==============================================================================
  * LOA ENGINE - FILTRO DE MENSAJES DE SISTEMA (EARLY DROP)
@@ -118,6 +120,7 @@ export function resolveChannelFromEvent({
   source = '',
   campaignName = '',
   isForm = false,
+  isMessengerForm = false,
   formId = null,
   hasMetaPage = false
 } = {}) {
@@ -125,7 +128,8 @@ export function resolveChannelFromEvent({
   const s = String(source || '').toLowerCase();
   const c = String(campaignName || '').toUpperCase();
 
-  if (isForm || formId || /FORMULARIO|\bFORM\b/.test(c)) return 'FORM';
+  if (isMessengerForm) return 'FB-MSGR-FORM';
+  if (isForm || formId || /FORMULARIO|\bFORM\b|\bFM\b/.test(c)) return 'FORM';
 
   // Metadatos explícitos del transporte (máxima prioridad)
   // [15/10] GHL usa `message_type` nativos: TYPE_SMS, TYPE_EMAIL, TYPE_FACEBOOK,
@@ -145,12 +149,83 @@ export function resolveChannelFromEvent({
 }
 
 /**
- * [REGLA DEFINITIVA — 15/10] El motor SOLO opera canales META: FACEBOOK (Messenger y
- * formulario de Lead Ads) e INSTAGRAM (IG-DM). WSP (WhatsApp), SMS y Email los
- * gestiona GHL nativamente (workflows del propio GHL): el motor NO se entromete.
+ * [REGLA DEFINITIVA] El motor opera únicamente canales META (Facebook normal,
+ * Formulario dentro de Messenger, Lead Ads Forms e Instagram). WSP/SMS/Email se omiten.
  */
-export const CANALES_PERMITIDOS = ['FB-MSGR', 'FORM', 'IG-DM'];
+export const CANALES_PERMITIDOS = ['FB-MSGR', 'FB-MSGR-FORM', 'FORM', 'IG-DM'];
 
 export function esCanalPermitido(channel) {
   return CANALES_PERMITIDOS.includes(String(channel || ''));
+}
+
+/**
+ * Detecta mensajes automáticos de formularios abiertos DENTRO de Messenger
+ * (inglés/español y bloques clave-valor) y extrae teléfono E.164, nombre y formId.
+ *
+ * @param {Array<object>} messages
+ * @returns {{
+ *   isFormMessage: boolean,
+ *   isMessengerFormMsg: boolean,
+ *   phone: string|null,
+ *   fullName: string|null,
+ *   formId: string|null,
+ *   matchedBody: string|null
+ * }}
+ */
+export function extractMessengerFormSubmission(messages = []) {
+  const list = Array.isArray(messages) ? messages : [];
+  const introRx = /filled\s+out\s+your\s+form|complet[eé]\s+tu\s+formulario|llen[eé]\s+tu\s+formulario|respond[ií]\s+(?:a\s+)?tus?\s+preguntas|sent\s+you\s+their\s+contact\s+info/i;
+  const phoneLineRx = /(?:phone(?:\s*number)?|tel[eé]fono|n[uú]mero(?:\s+de\s+tel[eé]fono)?|celular|m[oó]vil)\s*:\s*([^\r\n]+)/i;
+  const fullNameRx = /(?:full\s*name|nombre\s*completo|nombre)\s*:\s*([^\r\n]+)/i;
+  const firstNameRx = /(?:first\s*name|primer\s*nombre)\s*:\s*([^\r\n]+)/i;
+  const lastNameRx = /(?:last\s*name|apellidos?)\s*:\s*([^\r\n]+)/i;
+  const formIdRx = /form[_\-\s]*id[:=\s]+(\d{10,20})/i;
+
+  let isFormMessage = false;
+  let isMessengerFormMsg = false;
+  let phone = null;
+  let fullName = null;
+  let formId = null;
+  let matchedBody = null;
+
+  for (const m of list) {
+    if (!m || m.direction === 'outbound') continue;
+    const body = String(m.body || '').trim();
+    if (!body) continue;
+
+    const msgType = String(m.messageType || m.type || '').toLowerCase();
+    const isFbMsg = /facebook|messenger|type_facebook/.test(msgType) || Boolean(m?.meta?.fb?.pageId || m?.meta?.fb);
+    const hasIntro = introRx.test(body);
+    const pMatch = body.match(phoneLineRx);
+    const fMatch = body.match(fullNameRx);
+    const firstMatch = body.match(firstNameRx);
+    const lastMatch = body.match(lastNameRx);
+    const hasStructuredKv = Boolean(pMatch && (fMatch || firstMatch || lastMatch) && /\n/.test(body));
+
+    if (!hasIntro && !hasStructuredKv) continue;
+
+    isFormMessage = true;
+    if (isFbMsg) isMessengerFormMsg = true;
+    if (!matchedBody) matchedBody = body;
+
+    if (!phone && pMatch?.[1]) {
+      const normalized = normalizeToE164(pMatch[1]) || normalizeToE164(pMatch[1], { estricto: false });
+      if (normalized) phone = normalized;
+    }
+
+    if (!fullName) {
+      if (fMatch?.[1]) {
+        fullName = fMatch[1].trim();
+      } else if (firstMatch?.[1] || lastMatch?.[1]) {
+        fullName = `${firstMatch?.[1] || ''} ${lastMatch?.[1] || ''}`.trim();
+      }
+    }
+
+    if (!formId) {
+      const idMatch = body.match(formIdRx);
+      if (idMatch?.[1]) formId = idMatch[1];
+    }
+  }
+
+  return { isFormMessage, isMessengerFormMsg, phone, fullName, formId, matchedBody };
 }

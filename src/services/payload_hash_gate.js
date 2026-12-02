@@ -80,7 +80,7 @@ export function limpiarGate() {
 // ==============================================================================
 const CAMPOS_COMERCIALES = [
   'firstname', 'lastname', 'email', 'mobile', 'phone', 'homephone', 'otherphone',
-  'cf_3451', 'cf_2572', 'cf_2610', 'cf_3507', 'cf_3472',
+  'cf_3590', 'cf_3451', 'cf_2572', 'cf_2610', 'cf_3507', 'cf_3472',
   'spl_num_compras', 'spl_fecha_ultima_compra', 'spl_fecha_primera_compra',
   'cf_3392', 'cf_994', 'cf_1876', 'contact_no', 'cf_1157',
   'splareacodes_state', 'splareacodes_state_code', 'wcf_acf_atf_3390'
