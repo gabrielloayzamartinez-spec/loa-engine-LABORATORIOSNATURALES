@@ -1130,11 +1130,11 @@ export async function routeChatByContact(contactId, isLive = false, isDryRun = f
         });
       }
       if (vContact) {
- // SEDE-SHIELD: Bloqueo total de contacto de otra sede
-        const vSede = (vContact.cf_3451 || '').toUpperCase().trim();
+ // SEDE-SHIELD: Bloqueo total de contacto de otra sede (prioriza cf_3590 SEDE ACTUAL)
+        const vSede = (vContact.cf_3590 || vContact.cf_3451 || '').toUpperCase().trim();
         const curSede = (currentSedeName || '').toUpperCase().trim();
         if (vSede && curSede && vSede !== curSede) {
-          console.warn(`[Agente 3] [SEDE-SHIELD] Bloqueado match vTiger ${vContact.id} (Sede: ${vSede}) para subcuenta de ${curSede}. Contacto invalidado.`);
+          console.warn(`[Agente 3] [SEDE-SHIELD] Bloqueado match vTiger ${vContact.id} (Sede Actual: ${vSede}) para subcuenta de ${curSede}. Contacto invalidado.`);
           vContact = null;
         }
       }
@@ -1165,7 +1165,7 @@ export async function routeChatByContact(contactId, isLive = false, isDryRun = f
             new Promise((_, reject) => setTimeout(() => reject(new Error('vTiger Timeout 2500ms')), 2500))
           ]);
           if (vc) {
-            const vSedeNuevo = String(vc.cf_3451 || '').toUpperCase().trim();
+            const vSedeNuevo = String(vc.cf_3590 || vc.cf_3451 || '').toUpperCase().trim();
             const curSedeNuevo = String(currentSedeName || '').toUpperCase().trim();
             if (!vSedeNuevo || !curSedeNuevo || vSedeNuevo === curSedeNuevo) {
               vContact = vc;
@@ -1364,9 +1364,9 @@ export async function routeChatByContact(contactId, isLive = false, isDryRun = f
       });
     }
 
- // C. FUZZY MATCHING FORENSE (Deduplicación Contextual de Historial)
+ // C. FUZZY MATCHING FORENSE (Deduplicación Contextual de Historial — solo si falta Ad ID o Tratamiento)
     const phoneParaDedupe = String(contact.phone || '').replace(/\D/g, '');
-    if ((!targetVtigerNota || !targetAdId || !targetTratamiento) && phoneParaDedupe.length >= 7) {
+    if ((!targetAdId || !targetTratamiento || targetTratamiento === UNKNOWN_TREATMENT) && phoneParaDedupe.length >= 7) {
       try {
         const searchRes = await fetchWithRetry(`https://services.leadconnectorhq.com/contacts/?locationId=${activeLocationId}&query=${phoneParaDedupe.slice(-10)}`, { headers: activeHeaders }, 1, isLive);
         if (searchRes.status === 200) {
@@ -1989,9 +1989,9 @@ export async function routeChatByContact(contactId, isLive = false, isDryRun = f
       }
     }
 
-    // 2. País (Siempre United States / US)
+    // 2. País (Siempre US)
     if (!contact.country || contact.country === '--') {
-      updatePayload.country = 'United States';
+      updatePayload.country = 'US';
     }
 
     // 3. Dirección Postal (address1)
@@ -2045,6 +2045,9 @@ export async function routeChatByContact(contactId, isLive = false, isDryRun = f
     const CRITICAL_CF_IDS = [
       ...Object.values(sedeFields),
       FORM_ID_FIELD_ID,
+      NOMBRE_ANUNCIO_FIELD,
+      CAMPANA_META_FIELD,
+      CONJUNTO_ANUNCIOS_FIELD,
       // Palacios (Legacy Fallback)
       '8EQtKkiW7Z022bcN0vhS', '5TY5AIOpu1c8f6WosyF2', 'RLxFOTXkICXLWShjaLaB',
       'GZKRu2z1Z156lRUfyrpo', '5js0Lfbh5XDLq87SDgdT', 'jfaxRCXTLZQCuzsTl49v',
@@ -2114,9 +2117,11 @@ export async function routeChatByContact(contactId, isLive = false, isDryRun = f
       };
     }
 
-    // PURGA EN VIVO DE ETIQUETAS OBSOLETAS O REASIGNADAS (NUNCA en Dry-Run ni sin cambios)
-    if (tagsToPurgeLive.length > 0) {
-      console.log(`[Agente 3] [CLEANUP] Purgando/reasignando etiquetas de ${contactId}: ${tagsToPurgeLive.join(', ')}`);
+    // En GHL API v2 (2021-07-28), PUT /contacts/:id con `tags: [...]` reemplaza la lista
+    // completa en 1 sola llamada atómica. Solo se usa DELETE /tags cuando `contrato.tags`
+    // queda totalmente vacío (GHL ignora arreglos vacíos en PUT).
+    if (contrato.tags.length === 0 && tagsToPurgeLive.length > 0) {
+      console.log(`[Agente 3] [CLEANUP] Vaciando etiquetas obsoletas de ${contactId}: ${tagsToPurgeLive.join(', ')}`);
       await fetchWithRetry(`https://services.leadconnectorhq.com/contacts/${contactId}/tags`, {
         method: 'DELETE',
         headers: activeHeaders,

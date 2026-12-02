@@ -121,6 +121,16 @@ export function yaAtendido(contactId, mensajeMs) {
   return (Date.now() - reg.atendidoEn) <= VENTANA_SIN_MENSAJE_MS;
 }
 
+let persistTimer = null;
+function schedulePersist() {
+  if (persistTimer) return;
+  persistTimer = setTimeout(() => {
+    persistTimer = null;
+    persistirMemoriaActividad().catch(() => {});
+  }, 5000);
+  if (typeof persistTimer.unref === 'function') persistTimer.unref();
+}
+
 /**
  * Marca que se atendió al contacto.
  * Solo avanza: una fecha de mensaje más antigua nunca retrocede la marca.
@@ -139,6 +149,7 @@ export function marcarAtendido(contactId, mensajeMs) {
     const corte = ahora - TTL_MS;
     for (const [id, r] of memoria) if (r.atendidoEn < corte) memoria.delete(id);
   }
+  schedulePersist();
 }
 
 /** Estadísticas para /api/health y la auditoría técnica. */

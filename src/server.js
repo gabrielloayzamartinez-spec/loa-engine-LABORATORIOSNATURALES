@@ -25,6 +25,8 @@ import { getQueue, getQueueStatus, shutdownQueues, JOBS, QUEUES } from './servic
 import { hydrateAllStores, shutdownStateStores } from './services/state/state_store.js';
 import { hydrateCursorStates, runForwardCure, runBackwardCure } from './services/curador_bidireccional_service.js';
 import { hydrateVtigerRetryQueue } from './services/vtiger_retry_queue.js';
+import { cargarMemoriaActividad, persistirMemoriaActividad } from './services/lead_activity_memory.js';
+import { hydrateMetaReferralStore, flushMetaReferralStore } from './services/meta_referral_store.js';
 import { getVtigerConfigStatus } from './services/vtigerClient.js';
 import { getActiveSedeAgents } from './agents/sede_agent.js';
 import { checkVTigerHealth, syncVtigerGroundTruthToBrain } from './services/vtiger_api_service.js';
@@ -80,9 +82,13 @@ const server = app.listen(PORT, '0.0.0.0', async () => {
 
   // 2.2 Hidratación del estado persistente (cursores + learning_brain + cola vTiger).
   hydrateAllStores()
-    .then(() => hydrateCursorStates(['PALACIOS', 'BENAVIDES', 'ROOSEVELT', 'PIURA']))
-    .then(() => hydrateVtigerRetryQueue())
-    .then(() => learningBrain.hydrate())
+    .then(() => Promise.all([
+      hydrateCursorStates(['PALACIOS', 'BENAVIDES', 'ROOSEVELT', 'PIURA']),
+      hydrateVtigerRetryQueue(),
+      cargarMemoriaActividad(),
+      hydrateMetaReferralStore(),
+      learningBrain.hydrate()
+    ]))
     .catch(err => console.warn(`[INIT] [STATE-WARN] Hidratación diferida con errores: ${err.message}. El motor continúa con estado en memoria.`));
 
   // 2.3 Validación de credenciales vTiger (fail-safe: WARN, nunca exit).
@@ -165,7 +171,8 @@ const server = app.listen(PORT, '0.0.0.0', async () => {
   // 15 min: la frescura la garantiza el Nivel 3 (reactivo por modifiedtime); este
   // carril queda como reconciliación de fondo.
   //   CURADOR_FORWARD_MS=900000  (15 min)
-  const curadorActivo = String(process.env.CURADOR_BIDIRECCIONAL_ENABLED ?? 'true').toLowerCase() !== 'false';
+  const n2MantenimientoOn = String(process.env.N2_MANTENIMIENTO_ENABLED ?? 'true').toLowerCase() !== 'false';
+  const curadorActivo = n2MantenimientoOn && String(process.env.CURADOR_BIDIRECCIONAL_ENABLED ?? 'true').toLowerCase() !== 'false';
   let curadorTimer = null;
   if (curadorActivo) {
     const msForward = Math.max(parseInt(process.env.CURADOR_FORWARD_MS || String(15 * 60 * 1000), 10) || 900000, 60000);
@@ -252,9 +259,11 @@ async function gracefulShutdown(signal) {
 
   try {
     await Promise.allSettled([
+      persistirMemoriaActividad(),
+      flushMetaReferralStore(),
+      learningBrain.flush(),
       shutdownQueues(),
-      shutdownStateStores(),
-      learningBrain.flush()
+      shutdownStateStores()
     ]);
     console.log('[SHUTDOWN] Colas, estado y memoria persistidos correctamente.');
   } catch (err) {

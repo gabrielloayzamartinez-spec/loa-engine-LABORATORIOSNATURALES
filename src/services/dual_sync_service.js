@@ -643,14 +643,14 @@ export function splitCamposMonotonos(campos = [], existentes = {}) {
  * @returns {{ tags: string[], preservadas: string[], removidas: string[] }}
  */
 export function mergeTagsPreservingStatus(actuales = [], nuevas = []) {
-  // [AUDITORÍA 27/11 — CONTRATO ÚNICO] Antes esta función sólo retiraba
-  // `no-compro`/`prospecto-vtiger`, y `TAGS_GESTIONADAS` (declarada arriba) NUNCA se
-  // usaba: `vtiger` y `vtiger-sincronizado` sobrevivían en cada sincronización.
-  // Medición real: 92.9% de los compradores de Roosevelt y 33% de los de Piura
-  // seguían con esas etiquetas de ruido. Ahora el merge pasa por el contrato:
-  // retira ruido, normaliza variantes legadas de canal y deja UNA etiqueta por
-  // familia. Las etiquetas de estatus comercial siguen protegidas.
-  const { tags, removidas } = aplicarContratoEtiquetas({ actuales, agregar: nuevas });
+  // [BLINDAJE NIVEL 1 vs NIVEL 2/3] Si el contacto en GHL YA porta una etiqueta
+  // `prov-*` viva puesta por Nivel 1 (Meta), Nivel 2/3 NO agrega el proveedor
+  // histórico de vTiger (`cf_2572`), evitando duplicar o pisar el proveedor del chat.
+  const yaTieneProv = (Array.isArray(actuales) ? actuales : []).some(t => /^prov-[a-z0-9-]+$/i.test(String(t).trim()));
+  const nuevasFiltradas = yaTieneProv
+    ? (Array.isArray(nuevas) ? nuevas : []).filter(t => !/^prov-/i.test(String(t).trim()))
+    : nuevas;
+  const { tags, removidas } = aplicarContratoEtiquetas({ actuales, agregar: nuevasFiltradas });
   const preservadas = TAGS_ESTATUS_PROTEGIDAS.filter(t => tags.includes(t));
   return { tags, preservadas, removidas };
 }

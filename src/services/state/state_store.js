@@ -212,8 +212,12 @@ async function getPool() {
   if (_pgAvailable === false) return null;
   try {
     const { Pool } = require('pg');
+    const isInternalOrLocal = /localhost|127\.0\.0\.1|^postgres:\/\/[^@]+@dpg-[a-z0-9-]+-a(?::\d+)?\//i.test(DATABASE_URL);
+    const forceSsl = String(process.env.PG_SSL || '').toLowerCase();
+    const useSsl = forceSsl === 'true' || (forceSsl !== 'false' && !isInternalOrLocal && /\./.test(DATABASE_URL));
     _pool = new Pool({
       connectionString: DATABASE_URL,
+      ...(useSsl ? { ssl: { rejectUnauthorized: false } } : {}),
       max: envInt('PG_POOL_MAX', 5),
       connectionTimeoutMillis: envInt('PG_CONNECT_TIMEOUT_MS', 3000),
       idleTimeoutMillis: 30000

@@ -125,15 +125,19 @@ const ancla = await runNivel3Tail({
 assert(ancla.inicializadas.some(i => i.sede === 'PALACIOS'), 'La primera vez se ancla en el último cambio');
 assert(ancla.encolados === 0, 'El ancla no encola histórico (eso es N2)');
 
+let sqlTailVistas = [];
 const avance = await runNivel3Tail({
   sedes: ['PALACIOS'],
   deps: {
     // Cambios "de hace minutos" en hora Lima: así el control de atraso no salta y
     // la prueba no depende de la hora a la que se ejecute.
-    query: async () => [
-      { id: '12x9', modifiedtime: limaHace(6) },
-      { id: '12x10', modifiedtime: limaHace(5) }
-    ],
+    query: async (q) => {
+      sqlTailVistas.push(q);
+      return [
+        { id: '12x9', modifiedtime: limaHace(6) },
+        { id: '12x10', modifiedtime: limaHace(5) }
+      ];
+    },
     encolar: async (p) => { encoladosTail.push(p); },
     cuotaDisponible: () => true,
     leerCursorDe: async (s) => cursores.get(s) || null,
@@ -141,6 +145,7 @@ const avance = await runNivel3Tail({
   }
 });
 assert(avance.encolados === 2, 'Encola los cambios nuevos');
+assert(sqlTailVistas.some(q => q.includes("cf_3590 = 'PALACIOS'")), 'El detector N3 filtra por cf_3590 (SEDE ACTUAL)');
 assert(encoladosTail.length === 2 && encoladosTail[0].sede === 'PALACIOS', 'Cada job lleva su sede');
 assert(cursores.get('PALACIOS') === limaHace(5), 'El cursor avanza al último cambio leído');
 
@@ -206,10 +211,12 @@ assert(anclaOrdenes.ancla === hace5, 'La primera vez el carril de órdenes se an
 assert(anclaOrdenes.encolados === 0, 'El ancla no encola ventas históricas');
 
 cursorOrdenes = '2026-01-01 00:00:00';
+let sqlOrdenVista = '';
 const ordenesLote = await runNivel3OrderTail({
   deps: {
     query: async (q) => {
       if (q.includes('FROM SalesOrder') && q.includes('ASC')) {
+        sqlOrdenVista = q;
         return [
           { id: 'O1', contact_id: 'C1', modifiedtime: hace5 },
           { id: 'O2', contact_id: 'C2', modifiedtime: hace5 },
@@ -217,7 +224,7 @@ const ordenesLote = await runNivel3OrderTail({
         ];
       }
       if (q.includes('FROM Contacts WHERE id =')) {
-        return [{ id: 'C1', cf_3451: 'PALACIOS' }, { id: 'C2', cf_3451: 'LIMA' }];
+        return [{ id: 'C1', cf_3590: 'BENAVIDES', cf_3451: 'PALACIOS' }, { id: 'C2', cf_3451: 'LIMA' }];
       }
       return [];
     },
@@ -227,9 +234,10 @@ const ordenesLote = await runNivel3OrderTail({
     guardarCursorOrdenesDe: async (v) => { cursorOrdenes = v; }
   }
 });
+assert(!sqlOrdenVista.includes('00:00:00 00:00:00'), 'SQL de SalesOrder sin doble hora malformada');
 assert(ordenesLote.ordenes === 3, 'Se leen las 3 órdenes del lote');
 assert(ordenesLote.encolados === 1, 'Solo se encola la orden de una sede válida');
-assert(encoladosOrden.length === 1 && encoladosOrden[0].sede === 'PALACIOS' && encoladosOrden[0].motivo === 'orden', 'El job lleva la sede del CONTACTO y el motivo "orden"');
+assert(encoladosOrden.length === 1 && encoladosOrden[0].sede === 'BENAVIDES' && encoladosOrden[0].motivo === 'orden', 'El job lleva la SEDE ACTUAL (cf_3590) del contacto y el motivo "orden"');
 assert(ordenesLote.sinSede === 1 && ordenesLote.sinContacto === 1, 'Se descartan la orden sin sede válida y la orden sin contacto');
 assert(cursorOrdenes === hace5, 'El cursor de órdenes avanza al último modifiedtime leído');
 

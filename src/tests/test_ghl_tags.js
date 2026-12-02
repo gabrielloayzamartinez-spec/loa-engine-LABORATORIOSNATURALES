@@ -16,6 +16,7 @@ import { resolveLeadProvider } from '../agents/nlp_symptom_engine.js';
 import { resolveChannelFromEvent, extractMessengerFormSubmission } from '../utils/system_message_filter.js';
 import { extraerPsidDeContacto } from '../services/ad_id_resolver.js';
 import { extractFormInfoFromCreative } from '../services/meta_api_service.js';
+import { mergeTagsPreservingStatus } from '../services/dual_sync_service.js';
 
 let pasadas = 0;
 function assert(cond, msg) {
@@ -215,5 +216,19 @@ const reasigMsgrForm = aplicarContratoEtiquetas({
 });
 assert(reasigMsgrForm.tags.includes('canal-messenger-form') && !reasigMsgrForm.tags.includes('canal-messenger') && !reasigMsgrForm.tags.includes('canal-forms'),
   'reasigna limpiamente hacia canal-messenger-form sin duplicar canal');
+
+// 12. Blindaje Nivel 1 vs Nivel 2/3: vTiger no pisa ni duplica el prov-* vivo de Nivel 1
+const mergeConN1 = mergeTagsPreservingStatus(
+  ['prov-ernesto', 'pagina-naturales-bionatural', 'canal-messenger-form', 'producto-potencia', 'sms-enviado'],
+  ['prov-in-house']
+);
+assert(mergeConN1.tags.includes('prov-ernesto') && !mergeConN1.tags.includes('prov-in-house'),
+  'N2/N3 respeta prov-* vivo de Nivel 1 sin duplicar proveedor');
+assert(mergeConN1.tags.includes('canal-messenger-form') && mergeConN1.tags.includes('sms-enviado'),
+  'N2/N3 conserva canal-messenger-form y sms-enviado intactos');
+
+const mergeSinN1 = mergeTagsPreservingStatus(['sms-enviado'], ['prov-in-house']);
+assert(mergeSinN1.tags.includes('prov-in-house') && mergeSinN1.tags.includes('sms-enviado'),
+  'N2/N3 sí inyecta prov-* de vTiger cuando el contacto aún no tiene proveedor en GHL');
 
 console.log(`[SUCCESS] ${pasadas} aserciones del contrato de etiquetas y Nivel 1 validadas al 100%.`);

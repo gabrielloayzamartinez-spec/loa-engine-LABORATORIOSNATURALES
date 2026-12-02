@@ -289,8 +289,8 @@ export async function runNivel3Tail({ limite = 10, sedes = VTIGER_SEDES_VALIDAS,
       let cursor = await leerCursorDe(sede);
 
       if (!cursor) {
-        // Ancla: el último cambio registrado. No se barre el histórico por aquí.
-        const qUltimo = `SELECT modifiedtime FROM Contacts WHERE ${VTIGER_FIELDS.SEDE} = '${sede}' ORDER BY modifiedtime DESC LIMIT 1;`;
+        // Ancla por OFICINA ACTUAL (cf_3590): el último cambio registrado en la sede viva.
+        const qUltimo = `SELECT modifiedtime FROM Contacts WHERE ${VTIGER_FIELDS.SEDE_ACTUAL} = '${sede}' ORDER BY modifiedtime DESC LIMIT 1;`;
         const ultimo = (await query(qUltimo, { context: 'nivel3-ancla' }))?.[0];
         if (ultimo?.modifiedtime) {
           await guardarCursorDe(sede, ultimo.modifiedtime);
@@ -330,7 +330,7 @@ export async function runNivel3Tail({ limite = 10, sedes = VTIGER_SEDES_VALIDAS,
       // (4 consultas/min en reposo, no 12). Si hay filas, la primera es justamente
       // la que mide el atraso.
       const filtroComprador = SOLO_COMPRADORES ? ` AND ${VTIGER_FIELDS.NUM_COMPRAS} > 0` : '';
-      const q = `SELECT id, modifiedtime FROM Contacts WHERE ${VTIGER_FIELDS.SEDE} = '${sede}'${filtroComprador} AND modifiedtime > '${cursor.replace(/'/g, '')}' ORDER BY modifiedtime ASC LIMIT ${cupo};`;
+      const q = `SELECT id, modifiedtime FROM Contacts WHERE ${VTIGER_FIELDS.SEDE_ACTUAL} = '${sede}'${filtroComprador} AND modifiedtime > '${cursor.replace(/'/g, '')}' ORDER BY modifiedtime ASC LIMIT ${cupo};`;
       const filas = await query(q, { context: 'nivel3-tail' }) || [];
 
       // [ANTI-ATRASO] Si el cambio más viejo pendiente ya tiene más de MAX_ATRASO_MIN,
@@ -340,7 +340,7 @@ export async function runNivel3Tail({ limite = 10, sedes = VTIGER_SEDES_VALIDAS,
       if (filas.length > 0) {
         const lagMin = (Date.now() - fechaVtigerMs(filas[0].modifiedtime)) / 60000;
         if (lagMin > MAX_ATRASO_MIN) {
-          const qAhora = `SELECT modifiedtime FROM Contacts WHERE ${VTIGER_FIELDS.SEDE} = '${sede}' ORDER BY modifiedtime DESC LIMIT 1;`;
+          const qAhora = `SELECT modifiedtime FROM Contacts WHERE ${VTIGER_FIELDS.SEDE_ACTUAL} = '${sede}' ORDER BY modifiedtime DESC LIMIT 1;`;
           const ahoraVt = (await query(qAhora, { context: 'nivel3-jump' }))?.[0]?.modifiedtime || null;
           if (ahoraVt) await guardarCursorDe(sede, ahoraVt);
           resumen.saltos.push({ sede, atrasoMin: Math.round(lagMin), nuevoCursor: ahoraVt });
@@ -437,8 +437,9 @@ export async function runNivel3OrderTail({ limite = 20, deps = {} } = {}) {
   // segmentación). Una orden de venta registrada hoy llena más CF en vTiger, pero
   // esos CF se reflejan al día siguiente: se corta en el inicio del día de Lima.
   // Así el equipo ve "hoy" sin que una venta a medio registrar le mueva la ficha.
-  const corteHoy = `${fechaLimaISO(new Date())} 00:00:00`;
-  const q = `SELECT id, contact_id, modifiedtime FROM SalesOrder WHERE modifiedtime > '${cursor.replace(/'/g, '')}' AND modifiedtime < '${corteHoy} 00:00:00' ORDER BY modifiedtime ASC LIMIT ${n};`;
+  const cortarHoy = String(process.env.N3_CORTAR_ORDENES_HOY || 'false').toLowerCase() === 'true';
+  const clausulaCorteHoy = cortarHoy ? ` AND modifiedtime < '${fechaLimaISO(new Date())} 00:00:00'` : '';
+  const q = `SELECT id, contact_id, modifiedtime FROM SalesOrder WHERE modifiedtime > '${cursor.replace(/'/g, '')}'${clausulaCorteHoy} ORDER BY modifiedtime ASC LIMIT ${n};`;
   const ordenes = await query(q, { context: 'nivel3-ordenes', inheritedSede: 'PALACIOS' }) || [];
   resumen.ordenes = ordenes.length;
   if (ordenes.length === 0) return resumen;

@@ -20,6 +20,9 @@
 import fs from 'fs';
 import path from 'path';
 import { normalizeToE164 } from '../utils/geo_phone_sanitizer.js';
+import { getStateStore } from './state/state_store.js';
+
+const store = getStateStore('meta_referrals');
 
 const DATA_DIR = path.join(process.cwd(), 'data');
 const BACKUP_FILE = path.join(DATA_DIR, 'state_meta_referrals.json');
@@ -111,6 +114,7 @@ function persistToDisk() {
       const tmp = `${BACKUP_FILE}.tmp.${Date.now()}`;
       fs.writeFileSync(tmp, JSON.stringify(items, null, 2), 'utf-8');
       fs.renameSync(tmp, BACKUP_FILE);
+      store.set('referrals_v1', items).catch(() => {});
     } catch (err) {
       console.warn(`[MetaReferralStore] [PERSIST-WARN] ${err.message}`);
     }
@@ -229,6 +233,7 @@ function persistLeadMatchesToDisk() {
       const tmp = `${LEAD_MATCH_FILE}.tmp.${Date.now()}`;
       fs.writeFileSync(tmp, JSON.stringify(items, null, 2), 'utf-8');
       fs.renameSync(tmp, LEAD_MATCH_FILE);
+      store.set('lead_matches_v1', items).catch(() => {});
     } catch (err) {
       console.warn(`[MetaReferralStore] [LEAD-PERSIST-WARN] ${err.message}`);
     }
@@ -299,4 +304,64 @@ export function getMetaLeadByPhone(pageId = '', phone = '') {
     return item;
   }
   return null;
+}
+
+/**
+ * Hidrata referrals y lead matches desde StateStore (PostgreSQL cuando está activo).
+ */
+export async function hydrateMetaReferralStore() {
+  try {
+    const now = Date.now();
+    const refs = await store.get('referrals_v1', null);
+    if (Array.isArray(refs)) {
+      for (const item of refs) {
+        if (item?.psid && item.timestamp && (now - item.timestamp) < DEFAULT_TTL_MS && !referralsByPsid.has(String(item.psid))) {
+          referralsByPsid.set(String(item.psid), item);
+          pushToPageMap(item);
+        }
+      }
+    }
+    const matches = await store.get('lead_matches_v1', null);
+    if (Array.isArray(matches)) {
+      for (const item of matches) {
+        if (item?.phone && item.timestamp && (now - item.timestamp) < LEAD_MATCH_TTL_MS) {
+          if (item.pageId && !leadMatchesByKey.has(`${item.pageId}:${item.phone}`)) {
+            leadMatchesByKey.set(`${item.pageId}:${item.phone}`, item);
+          }
+          if (!leadMatchesByKey.has(item.phone)) {
+            leadMatchesByKey.set(item.phone, item);
+          }
+        }
+      }
+    }
+  } catch (err) {
+    console.warn(`[MetaReferralStore] [PG-HYDRATE-WARN] ${err.message}`);
+  }
+}
+
+/**
+ * Vuelca de forma inmediata el estado actual al StateStore (para SIGTERM/SIGINT).
+ */
+export async function flushMetaReferralStore() {
+  try {
+    const now = Date.now();
+    const refs = [];
+    for (const [, item] of referralsByPsid.entries()) {
+      if ((now - item.timestamp) < DEFAULT_TTL_MS) refs.push(item);
+    }
+    const seen = new Set();
+    const matches = [];
+    for (const [, item] of leadMatchesByKey.entries()) {
+      if ((now - item.timestamp) >= LEAD_MATCH_TTL_MS) continue;
+      const sig = `${item.pageId || ''}:${item.phone}`;
+      if (!seen.has(sig)) {
+        seen.add(sig);
+        matches.push(item);
+      }
+    }
+    await Promise.allSettled([
+      store.set('referrals_v1', refs),
+      store.set('lead_matches_v1', matches)
+    ]);
+  } catch { /* best-effort */ }
 }

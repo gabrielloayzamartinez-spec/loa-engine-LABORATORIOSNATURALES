@@ -2606,7 +2606,19 @@ async function reprocesarConversacionesDesde(desdeMs) {
           await sleep(120);
         }
 
-        url = finDeVentana ? null : (d?.meta?.nextPageUrl || null);
+        if (finDeVentana) {
+          url = null;
+        } else if (d?.meta?.nextPageUrl) {
+          url = d.meta.nextPageUrl;
+        } else if (conversaciones.length === 100) {
+          const lastCv = conversaciones[conversaciones.length - 1];
+          const lastSort = Array.isArray(lastCv?.sort) && lastCv.sort.length > 0
+            ? lastCv.sort[0]
+            : new Date(lastCv?.lastMessageDate || 0).getTime();
+          url = lastSort ? `https://services.leadconnectorhq.com/conversations/search?locationId=${loc.id}&limit=100&startAfterDate=${lastSort}` : null;
+        } else {
+          url = null;
+        }
       }
 
       totalContactos += delDia;
