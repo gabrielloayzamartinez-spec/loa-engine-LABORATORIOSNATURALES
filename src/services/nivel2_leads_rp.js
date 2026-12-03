@@ -8,6 +8,7 @@ import { getActiveSedes, getGhlHeaders } from '../config/index.js';
 import { ghlFetch } from '../utils/ghl_http_client.js';
 import { loadCursor, saveCursor } from './nivel2_cursor.js';
 import { aplicarContratoEtiquetas, etiquetaCanal, etiquetaProveedor, etiquetaProducto, etiquetaSede, TAGS_ESTADO } from '../domain/ghl_tags.js';
+import { buildNombreFields } from './dual_sync_service.js';
 
 const GHL_BASE = 'https://services.leadconnectorhq.com';
 
@@ -116,12 +117,13 @@ export async function runLeadsRp({ rate = 6, lotes = 15 } = {}) {
         counters.total++;
         const phone = normPhone(rec.homephone, rec.mobile, rec.phone);
         if (!phone) { counters.skip++; continue; }
-        const nombre = `${rec.firstname || ''} ${rec.lastname || ''}`.trim();
-        const parts = nombre.split(' ');
+        const nombreLimpio = buildNombreFields(rec);
         const gh = { ...headers, Version: '2021-07-28', 'Content-Type': 'application/json', Accept: 'application/json' };
         const payload = {
           locationId: locId, phone,
-          firstName: parts[0] || '', lastName: parts.slice(1).join(' '),
+          ...(nombreLimpio.firstName ? { firstName: nombreLimpio.firstName } : {}),
+          ...(nombreLimpio.lastName ? { lastName: nombreLimpio.lastName } : {}),
+          ...(nombreLimpio.name ? { name: nombreLimpio.name } : {}),
           customFields: buildCf(cfd, rec, code)
           // [AUDITORÍA 27/11] `tags` se retiró del cuerpo del upsert: GHL reemplaza
           // la lista y este job habría borrado `meta-ads`/`canal-messenger` de los

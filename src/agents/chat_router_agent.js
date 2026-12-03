@@ -5,7 +5,7 @@ import { resolveChannelFromEvent, detectSystemMessage, esCanalPermitido, extract
 import { getOwnerKeyByPageId, getPageMatrixEntry, getQueueTagByPageId, getSmartViewTagsByPageId, getProveedorTagByPageId } from '../config/page_matrix.js';
 import { resolveDefaultFormIdByPageId, resolveFormIdFieldId, resolveFormMetaById } from '../config/meta_forms.js';
 import { recordAuditEvent } from '../services/audit_logger.js';
-import { resolveCustomFieldIds } from '../services/dual_sync_service.js';
+import { resolveCustomFieldIds, limpiarNombre, esNombreBasura } from '../services/dual_sync_service.js';
 import { resolverSedeCamposDinamicos } from '../services/ghl_fields_map.js';
 import { ghlFetch, GHL_HEADERS } from '../utils/ghl_http_client.js';
 import { analyzeSymptoms, extractShippingData, buildVtigerSource, buildOrigenDeContacto, resolveLeadProvider, resolveExplicitProviderFromMetaText, resolveLeadSede, resolveLeadChannel, inferTreatmentFromCampaignOrUtm, isValidMetaAdId, isAdsetCandidate } from './nlp_symptom_engine.js';
@@ -1980,12 +1980,18 @@ export async function routeChatByContact(contactId, isLive = false, isDryRun = f
       }
     }
 
-    // 1.1 Nombre (si viene en mensaje de formulario y contacto no tiene nombre válido)
-    if (autoFormFullName && (!contact.firstName || contact.firstName === 'Lead' || contact.firstName === '--')) {
-      const nameParts = autoFormFullName.split(/\s+/);
-      updatePayload.firstName = nameParts[0] || autoFormFullName;
-      if (nameParts.length > 1) {
-        updatePayload.lastName = nameParts.slice(1).join(' ');
+    // 1.1 Nombre (si viene en formulario se prioriza sobre vacío/basura; si en GHL hay "LEAD" o dígitos, se sanea)
+    const cleanAutoName = limpiarNombre(autoFormFullName || '');
+    if (cleanAutoName && esNombreBasura(contact.firstName)) {
+      const nameParts = cleanAutoName.split(/\s+/);
+      updatePayload.firstName = nameParts[0] || cleanAutoName;
+      updatePayload.lastName = nameParts.length > 1 ? nameParts.slice(1).join(' ') : null;
+    } else {
+      if (contact.firstName && esNombreBasura(contact.firstName)) {
+        updatePayload.firstName = limpiarNombre(contact.firstName) || null;
+      }
+      if (contact.lastName && esNombreBasura(contact.lastName)) {
+        updatePayload.lastName = limpiarNombre(contact.lastName) || null;
       }
     }
 

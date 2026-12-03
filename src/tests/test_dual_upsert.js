@@ -22,7 +22,7 @@ import {
   partitionFields, mergeTagsPreservingStatus, esCampoHistorialProtegido,
   CAMPOS_HISTORIAL_PROTEGIDOS, TAGS_ESTATUS_PROTEGIDAS, isCentralConfigured,
   syncVtigerContactDual, SOLO_COMPRADORES, esRegistroComprador,
-  limpiarNombre, buildNombreFields, parseFechaGhl, debeAvanzarFecha,
+  limpiarNombre, esNombreBasura, buildNombreFields, parseFechaGhl, debeAvanzarFecha,
   sedeMasRecienteYaSincronizada
 } from '../services/dual_sync_service.js';
 import { normalizeToE164, hasValidPhone, splitCityAndState, buildSanitizedGeoFields, isUsStateCode, isNanpValid, explainPhoneRejection } from '../utils/geo_phone_sanitizer.js';
@@ -337,6 +337,17 @@ assert(limpiarNombre('JOSÉ') === 'JOSÉ', 'Conserva acentos');
 assert(limpiarNombre('MUÑOZ') === 'MUÑOZ', 'Conserva la eñe');
 assert(limpiarNombre("O'BRIEN") === "O'BRIEN", 'Conserva apóstrofes');
 assert(limpiarNombre('DE LA CRUZ') === 'DE LA CRUZ', 'Conserva apellidos compuestos');
+assert(limpiarNombre('LEAD') === '' && limpiarNombre('lead') === '' && limpiarNombre('LEEAD') === '', 'Descarta placeholder LEAD y variantes');
+assert(limpiarNombre('8184268634') === '' && limpiarNombre('0') === '', 'Descarta números telefónicos o ceros como nombre');
+assert(limpiarNombre('ZAMUDIO 5098451818') === 'ZAMUDIO', 'Limpia teléfono incrustado conservando el apellido real');
+assert(limpiarNombre('Martinez 6:00Pm') === 'Martinez' && limpiarNombre('Avalos 4PM') === 'Avalos', 'Limpia horarios de llamada incrustados');
+assert(limpiarNombre('LEONARD0O') === 'LEONARDO', 'Corrige cero tipeado junto a O dentro del nombre');
+assert(esNombreBasura('LEAD') && esNombreBasura('8184268634') && !esNombreBasura('MARIA'), 'esNombreBasura distingue placeholders/dígitos de nombres reales');
+
+const nLead = buildNombreFields({ firstname: 'LEAD', lastname: 'LEAD' });
+assert(nLead.firstName === '' && nLead.lastName === '' && nLead.name === undefined, 'LEAD + LEAD produce campos vacíos y nunca "LEAD LEAD"');
+const nParcial = buildNombreFields({ firstname: 'MICHELLE', lastname: 'LEAD' });
+assert(nParcial.firstName === 'MICHELLE' && nParcial.lastName === '' && nParcial.name === 'MICHELLE', 'MICHELLE + LEAD conserva solo MICHELLE');
 
 const n1 = buildNombreFields({ firstname: 'MIGUEL', lastname: 'REVILLA' });
 assert(n1.firstName === 'MIGUEL' && n1.lastName === 'REVILLA' && n1.name === 'MIGUEL REVILLA', 'Caso normal: nombre y apellido bien separados');

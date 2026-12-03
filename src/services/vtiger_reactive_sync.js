@@ -23,6 +23,7 @@ import { ghlFetch } from '../utils/ghl_http_client.js';
 import { SEDES_GATEWAY } from '../config/index.js';
 import { normalizeToE164 } from '../utils/geo_phone_sanitizer.js';
 import { marcarProcesadoReactivo } from './reactive_cooldown.js';
+import { limpiarNombre, esNombreBasura } from './dual_sync_service.js';
 
 // ──────────────────────────────────────────────────────────────────────────────
 // CONSTANTES DEL PROTOCOLO
@@ -142,8 +143,8 @@ export function normalizarEventoVtiger(raw = {}) {
       eventType,
       vtigerId,
       timestamp: meta.timestamp ? new Date(meta.timestamp).toISOString() : new Date().toISOString(),
-      firstname: limpiarTexto(c.firstname || c.first_name, 60),
-      lastname: limpiarTexto(c.lastname || c.last_name, 60),
+      firstname: limpiarNombre(c.firstname || c.first_name).slice(0, 60),
+      lastname: limpiarNombre(c.lastname || c.last_name).slice(0, 60),
       phone,
       email: limpiarTexto(c.email, 120),
       sede: limpiarTexto(c.sede || c.cf_3590 || c.cf_3451, 40).toUpperCase(),
@@ -224,10 +225,10 @@ export async function procesarEventoReactivo(raw, opts = {}) {
 
   // 4. Construir payload mínimo (solo campos que vienen, sin notas redundantes).
   const upsert = {};
-  if (e.firstname || e.lastname) {
-    upsert.firstName = e.firstname;
-    upsert.lastName = e.lastname;
-  }
+  if (e.firstname) upsert.firstName = e.firstname;
+  else if (existente?.firstName && esNombreBasura(existente.firstName)) upsert.firstName = null;
+  if (e.lastname) upsert.lastName = e.lastname;
+  else if (existente?.lastName && esNombreBasura(existente.lastName)) upsert.lastName = null;
   if (e.phone) upsert.phone = e.phone;
   if (e.email) upsert.email = e.email;
 

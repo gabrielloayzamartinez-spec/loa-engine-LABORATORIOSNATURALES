@@ -421,19 +421,59 @@ export const TAGS_ESTATUS_PROTEGIDAS = [];
  * @param {string} valor
  * @returns {string} el valor limpio, o '' si no aporta nada
  */
+/**
+ * ¿El texto de nombre contiene marcadores basura ("LEAD", teléfonos, horarios, vacío)?
+ * @param {*} valor
+ * @returns {boolean}
+ */
+export function esNombreBasura(valor = '') {
+  if (valor === null || valor === undefined || typeof valor === 'boolean') return true;
+  const raw = String(valor).trim();
+  if (!raw) return true;
+  if (limpiarNombre(raw) === '') return true;
+  if (/\bl+e+a+d+s?\b/i.test(raw)) return true;
+  if (/\d/.test(raw)) return true;
+  return false;
+}
+
 export function limpiarNombre(valor = '') {
-  // [DEFECTO CORREGIDO] Sin esta comprobación, `String(null)` produce "null" y
-  // `String(0)` produce "0": la tarjeta habría mostrado el literal "null" como
-  // nombre. Sólo se aceptan cadenas y números como texto válido.
   if (valor === null || valor === undefined) return '';
   if (typeof valor === 'boolean') return '';
-  const limpio = String(valor)
-    .replace(/\s+/g, ' ')
-    .trim();
-  // Marcadores vacíos que no son nombres reales
-  if (!limpio) return '';
-  if (/^[.\-_*]+$/.test(limpio)) return '';
-  return limpio;
+  let s = String(valor).replace(/\s+/g, ' ').trim();
+  if (!s || /^[.\-_*]+$/.test(s)) return '';
+
+  // Si hay múltiples tokens cortos mezclados con dígitos dentro de las palabras (ej. "5 5 55nn B5 N5b. 5n"), descartar.
+  const mixedTokens = s.split(/\s+/).filter(t => /[A-Za-z]/.test(t) && /\d/.test(t) && !/\d{1,2}(?:[:.]\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)$/i.test(t));
+  if (mixedTokens.length >= 2) return '';
+
+  // 1. Cortar anotaciones de callcenter tras barra o guión ("ANA/ 23/10...", "VIDAL - MUESTRA")
+  s = s.replace(/\/\s*(?:\d|lunes|martes|miercoles|miércoles|jueves|viernes|sabado|sábado|domingo|hora|llamar|lead|contestadora).*$/i, '');
+  s = s.replace(/\s+-\s*(?:muestra|lead|contestadora|llamar|no\s+contesta).*$/i, '');
+
+  // 2. Quitar horas ("6:00Pm", "4PM", "8.30 p.m", "HORA 6") y fechas ("23/10", "16-06")
+  s = s.replace(/\d{1,2}(?:[:.]\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)\b/gi, ' ');
+  s = s.replace(/\bhora\s*\d+(?:[:.]\d{2})?\b/gi, ' ');
+  s = s.replace(/\b\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?\b/g, ' ');
+
+  // 3. Corregir cero tipeado por letra O dentro de palabra ("LEONARD0O" -> "LEONARDO") y quitar resto de números
+  s = s.replace(/([A-Za-zÁÉÍÓÚÜÑáéíóúüñ])0+([A-Za-zÁÉÍÓÚÜÑáéíóúüñ])/g, (_, a, b) => (
+    a.toUpperCase() === 'O' || b.toUpperCase() === 'O' ? `${a}${b}` : `${a}O${b}`
+  ));
+  s = s.replace(/\d+/g, ' ');
+
+  // 4. Retirar placeholders de vTiger / callcenter ("LEAD", "LEEAD", "CONTESTADORA", "SIN NOMBRE", etc.)
+  s = s.replace(/\b(?:l+e+a+d+s?|llamar|contestadora|buzon|buzón|sin\s+nombre|sin\s+apellido|no\s+name|noname|unknown|desconocid[oa]?|null|none|n\/a)\b/gi, ' ');
+
+  // 5. Limpiar puntuación colgante (preservando apóstrofes internos como O'BRIEN)
+  s = s.replace(/^[.\-_,/:;+*#@\s]+|[.\-_,/:;+*#@\s]+$/g, '');
+  s = s.replace(/\s{2,}/g, ' ').trim();
+  if (!s || /^[.\-_*]+$/.test(s)) return '';
+
+  // Rechazar códigos sueltos de 2 letras de callcenter
+  if (['NA', 'SN', 'NC', 'XX', 'PM', 'AM'].includes(s.toUpperCase())) return '';
+  if (!/[A-Za-zÁÉÍÓÚÜÑáéíóúüñ]/.test(s)) return '';
+
+  return s;
 }
 
 /**
@@ -1179,6 +1219,42 @@ export async function upsertWithHistoryProtection(payload, ctx = {}) {
   if (merged.tags.length > 0) body.tags = merged.tags;
 
   delete body.postalCode;
+
+  // [BLINDAJE NOMBRES LEAD / DÍGITOS]
+  // - GHL API v2 ignora `""` en firstName/lastName pero SÍ borra con `null`.
+  // - Si vTiger no trae nombre real (`""`) y GHL tiene basura ("LEAD", dígitos), enviamos `null` para limpiarlo.
+  // - Si vTiger no trae nombre real (`""`) y GHL YA tiene un nombre real limpio (ej. de Facebook), omitimos el campo para NO pisarlo.
+  const cleanFn = limpiarNombre(body.firstName);
+  const cleanLn = limpiarNombre(body.lastName);
+  const ghlFnActual = existente?.firstName ?? '';
+  const ghlLnActual = existente?.lastName ?? '';
+
+  if (cleanFn) {
+    body.firstName = cleanFn;
+  } else if (existente && ghlFnActual && esNombreBasura(ghlFnActual)) {
+    body.firstName = null;
+  } else {
+    delete body.firstName;
+  }
+
+  if (cleanLn) {
+    body.lastName = cleanLn;
+  } else if (existente && ghlLnActual && esNombreBasura(ghlLnActual)) {
+    body.lastName = null;
+  } else {
+    delete body.lastName;
+  }
+
+  const finalFn = body.firstName || (!esNombreBasura(ghlFnActual) ? limpiarNombre(ghlFnActual) : '');
+  const finalLn = body.lastName || (!esNombreBasura(ghlLnActual) ? limpiarNombre(ghlLnActual) : '');
+  const fullClean = [finalFn, finalLn].filter(Boolean).join(' ').trim();
+  if (fullClean) {
+    body.name = fullClean;
+  } else if (existente && ((ghlFnActual && esNombreBasura(ghlFnActual)) || (ghlLnActual && esNombreBasura(ghlLnActual)))) {
+    body.name = null;
+  } else {
+    delete body.name;
+  }
 
   const res = await ghlFetch('https://services.leadconnectorhq.com/contacts/upsert', {
     method: 'POST',

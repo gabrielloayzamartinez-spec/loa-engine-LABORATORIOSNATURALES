@@ -37,7 +37,7 @@ import { recordAuditEvent } from './audit_logger.js';
 import { getGhlHeaders } from '../config/index.js';
 import { ghlFetch } from '../utils/ghl_http_client.js';
 import { getStateStore } from './state/state_store.js';
-import { resolveCustomFieldIds, isCentralConfigured } from './dual_sync_service.js';
+import { resolveCustomFieldIds, isCentralConfigured, buildNombreFields } from './dual_sync_service.js';
 import { readSecret } from '../config/secrets.js';
 import { clasificarCliente } from '../domain/segmentacion.js';
 import { filtroVtigerAntesDeHoy, n2SoloHistorico } from '../domain/ventana_temporal.js';
@@ -588,7 +588,7 @@ export async function syncContactOrderHistory({ vContact, ordenesPorContacto = n
   const phone = String(vContact.homephone || vContact.mobile || vContact.phone || '').replace(/\D/g, '');
   if (phone.length < 7) return { ok: false, skipped: true, reason: 'sin teléfono' };
 
-  const nombre = `${vContact.firstname || ''} ${vContact.lastname || ''}`.trim();
+  const nombre = buildNombreFields(vContact).name || '';
 
   // Órdenes de la sede del contacto
   let ordenes = ordenesPorContacto?.get(String(vContact.id))
