@@ -1678,7 +1678,24 @@ app.post('/webhook/vtiger-sync', async (req, res) => {
           });
         }
 
-        const resultado = await syncVtigerContactDual(registro);
+        const vtigerContactId = String(registro.contact_id || registro.id || '').trim();
+        const sedeRaw = String(req.query?.sede || registro.cf_3590 || registro.cf_3451 || registro.sede || '')
+          .toUpperCase()
+          .replace(/[^A-Z]/g, '');
+
+        if (/^12x\d+$/i.test(vtigerContactId) && ['PALACIOS', 'BENAVIDES', 'ROOSEVELT', 'PIURA'].includes(sedeRaw)) {
+          const enq = await encolarContacto({
+            sede: sedeRaw,
+            vtigerId: vtigerContactId,
+            modifiedtime: String(registro.modifiedtime || ''),
+            prioridad: 1,
+            origen: 'webhook-vtiger'
+          });
+          console.log(`[vTiger Sync Webhook] Encolado reactivo sin radar: ${vtigerContactId} -> ${sedeRaw} (ok=${enq.ok})`);
+          return;
+        }
+
+        const resultado = await syncVtigerContactDual(registro, { permitirLead: true });
 
         if (resultado.skipped) {
           console.warn(`[vTiger Sync] [SKIP] Registro descartado: ${resultado.reason}`);

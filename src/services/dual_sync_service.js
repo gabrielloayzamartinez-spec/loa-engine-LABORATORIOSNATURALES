@@ -682,15 +682,26 @@ export function splitCamposMonotonos(campos = [], existentes = {}) {
  * @param {string[]} nuevas etiquetas que el middleware quiere añadir
  * @returns {{ tags: string[], preservadas: string[], removidas: string[] }}
  */
-export function mergeTagsPreservingStatus(actuales = [], nuevas = []) {
+export function mergeTagsPreservingStatus(actuales = [], nuevas = [], { tratamiento = '' } = {}) {
   // [BLINDAJE NIVEL 1 vs NIVEL 2/3] Si el contacto en GHL YA porta una etiqueta
   // `prov-*` viva puesta por Nivel 1 (Meta), Nivel 2/3 NO agrega el proveedor
   // histórico de vTiger (`cf_2572`), evitando duplicar o pisar el proveedor del chat.
-  const yaTieneProv = (Array.isArray(actuales) ? actuales : []).some(t => /^prov-[a-z0-9-]+$/i.test(String(t).trim()));
+  const arrActuales = Array.isArray(actuales) ? actuales : [];
+  const yaTieneProv = arrActuales.some(t => /^prov-[a-z0-9-]+$/i.test(String(t).trim()));
   const nuevasFiltradas = yaTieneProv
     ? (Array.isArray(nuevas) ? nuevas : []).filter(t => !/^prov-/i.test(String(t).trim()))
     : nuevas;
-  const { tags, removidas } = aplicarContratoEtiquetas({ actuales, agregar: nuevasFiltradas });
+  // [PROMOCIÓN REACTIVA DE TRIAGE] Si el chat estaba en `producto-desconocido` y en
+  // vTiger ya tiene un padecimiento real (`cf_2610`), Nivel 3 lo promueve a `producto-<padecimiento>`.
+  const enTriageDesconocido = arrActuales.some(t => String(t).trim().toLowerCase() === 'producto-desconocido');
+  const prodPromovido = (enTriageDesconocido && tratamiento && String(tratamiento).toLowerCase() !== 'desconocido')
+    ? tratamiento
+    : null;
+  const { tags, removidas } = aplicarContratoEtiquetas({
+    actuales: arrActuales,
+    producto: prodPromovido,
+    agregar: nuevasFiltradas
+  });
   const preservadas = TAGS_ESTATUS_PROTEGIDAS.filter(t => tags.includes(t));
   return { tags, preservadas, removidas };
 }
@@ -1206,16 +1217,16 @@ export async function findContactByPhone(locationId, phone, headers) {
  * @returns {Promise<{ok:boolean, created:boolean, contactId:string|null, status:number, error?:string, tagsPreservadas:string[]}>}
  */
 export async function upsertWithHistoryProtection(payload, ctx = {}) {
-  const { headers, existente = null, tagsNuevas = [] } = ctx;
+  const { headers, existente = null, tagsNuevas = [], tratamiento = '' } = ctx;
 
   const body = { ...payload };
   if (!body.locationId) {
     return { ok: false, created: false, contactId: null, status: 0, error: 'locationId ausente', tagsPreservadas: [] };
   }
 
-  // Etiquetas: en un reingreso se preserva el estatus comercial.
+  // Etiquetas: en un reingreso se preserva el estatus comercial y se promueve producto-desconocido si aplica.
   const tagsActuales = (existente?.tags || []);
-  const merged = mergeTagsPreservingStatus(tagsActuales, tagsNuevas);
+  const merged = mergeTagsPreservingStatus(tagsActuales, tagsNuevas, { tratamiento });
   if (merged.tags.length > 0) body.tags = merged.tags;
 
   delete body.postalCode;
@@ -1509,7 +1520,8 @@ export async function syncVtigerContactDual(vContact = {}, { permitirLead = fals
       : await upsertWithHistoryProtection(construidoSede.operativa, {
           headers: sedeHeaders,
           existente: existenteSede,
-          tagsNuevas: construidoSede.tagsNuevas
+          tagsNuevas: construidoSede.tagsNuevas,
+          tratamiento: construidoSede.tratamiento
         });
     resultado.contactId = resultado.operativa.contactId;
     resultado.created = resultado.operativa.created;
