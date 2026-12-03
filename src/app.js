@@ -2,6 +2,7 @@ import express from 'express';
 import fs from 'fs';
 import path from 'path';
 import { GHL_CONFIG, META_CONFIG, FB_PAGE_ID_MAP, PAGE_TAG_MAP, PALACIOS_USERS, SEDES_GATEWAY, getGhlHeaders, getActiveSedes } from './config/index.js';
+import { getSedeByPageId } from './config/page_matrix.js';
 import { ghlFetch, GHL_HEADERS, getRateLimiterStatus, getConsumoPorServicio, getGhlRateState, hayCuotaRealDeFondo, factorDeRitmoDeFondo, getPresupuestoFondo, restaurarPresupuestoFondo, exportarPresupuestoFondo, getRepartoCuota, PRESUPUESTO_FONDO_DIARIO } from './utils/ghl_http_client.js';
 import { planDelDia, horaLima, franjaDeHora } from './config/quota_curve.js';
 import { processMasterContact } from './agents/master_processor.js';
@@ -374,7 +375,101 @@ const processedContactTimestamps = new Map();
 // 38 contactos y ~13 600 llamadas/hora. Con este backoff se reintentan cada 90 s,
 // suficiente para que GHL indexe la conversación, sin quemar cuota.
 const retryBackoff = new Map();
-const RETRY_BACKOFF_MS = 120 * 1000;
+const retryAttempts = new Map();
+const RETRY_STEPS_MS = [5000, 15000, 60000, 120000];
+function programarRetryProgresivo(contactId) {
+  const n = (retryAttempts.get(contactId) || 0) + 1;
+  retryAttempts.set(contactId, n);
+  const waitMs = RETRY_STEPS_MS[Math.min(n - 1, RETRY_STEPS_MS.length - 1)];
+  retryBackoff.set(contactId, Date.now() + waitMs);
+  return waitMs;
+}
+
+// [PULSO INSTANTÁNEO DESDE META — BAJA LATENCIA 3-6s]
+// Cuando Meta notifica un mensaje nuevo (t=0.3s), disparamos un pulso acotado SOLO
+// para esa sede tras 2.5s (tiempo de indexación de GHL), con debounce por sede.
+const pulsoRapidoTimers = new Map();
+const pulsoRapidoRunning = new Set();
+
+async function ejecutarPulsoRapidoSede(sedeId) {
+  const id = String(sedeId || '').toUpperCase().trim();
+  if (!id || pulsoRapidoRunning.has(id)) return;
+  const sede = getActiveSedes().find(s => s.sedeId === id && !s.isPaused);
+  if (!sede?.ghl?.locationId) return;
+
+  pulsoRapidoRunning.add(id);
+  try {
+    const locId = sede.ghl.locationId;
+    const headers = getGhlHeaders({ locationId: locId });
+    const convUrl = `https://services.leadconnectorhq.com/conversations/search?locationId=${locId}&limit=20&sort=desc&sortBy=last_message_date`;
+    const convRes = await fetchWithRetry(convUrl, { headers: { ...headers, 'Version': '2021-04-15' } });
+    if (convRes.status !== 200) return;
+    const convs = (await convRes.json()).conversations || [];
+
+    const pendientes = [];
+    for (const cv of convs) {
+      if (!cv.contactId) continue;
+      const tipo = String(cv.lastMessageType || cv.type || '').toLowerCase();
+      if (/sms|twilio|whatsapp|wsp|type_custom_provider|custom[-_ ]?provider|waba|email|mail|type_email/.test(tipo)) continue;
+      const msgMs = Number(cv.lastMessageDate || 0) || new Date(cv.lastMessageDate || 0).getTime() || 0;
+      if (!msgMs || !esDeHoyLima(msgMs)) continue;
+      const procesadoEn = processedContactTimestamps.get(cv.contactId) || 0;
+      if (msgMs <= procesadoEn) continue;
+      if ((retryBackoff.get(cv.contactId) || 0) > Date.now()) continue;
+      pendientes.push({ contactId: cv.contactId, msgMs });
+    }
+
+    if (pendientes.length === 0) return;
+    let necesitaReintento = false;
+    for (let i = 0; i < pendientes.length; i += 4) {
+      const lote = pendientes.slice(i, i + 4);
+      await Promise.all(lote.map(async ({ contactId, msgMs }) => {
+        try {
+          const result = await routeChatByContact(contactId, true, false, {
+            locationId: locId,
+            headers,
+            origen: 'meta-pulse',
+            mensajeMs: msgMs
+          });
+          if (result === 'RETRY' || result === 'RETRY_INDEXING') {
+            programarRetryProgresivo(contactId);
+            necesitaReintento = true;
+          } else {
+            retryAttempts.delete(contactId);
+            retryBackoff.delete(contactId);
+            processedContactTimestamps.set(contactId, Math.max(Date.now(), msgMs));
+            stats.contactsProcessed++;
+          }
+        } catch { /* el radar de 15s actúa como red de seguridad */ }
+      }));
+    }
+    if (necesitaReintento) {
+      programarPulsoRapidoSede(id, 5500);
+    }
+  } finally {
+    pulsoRapidoRunning.delete(id);
+  }
+}
+
+function programarPulsoRapidoSede(sedeId, delayMs = 2500) {
+  const id = String(sedeId || '').toUpperCase().trim();
+  if (!id || pulsoRapidoTimers.has(id)) return;
+  const t = setTimeout(() => {
+    pulsoRapidoTimers.delete(id);
+    ejecutarPulsoRapidoSede(id).catch(() => {});
+  }, delayMs);
+  if (t.unref) t.unref();
+  pulsoRapidoTimers.set(id, t);
+}
+
+function dispararPulsosDesdePayloadMeta(payload) {
+  const entries = Array.isArray(payload?.entry) ? payload.entry : [];
+  for (const entry of entries) {
+    if (!Array.isArray(entry?.messaging) || entry.messaging.length === 0) continue;
+    const sede = getSedeByPageId(String(entry.id || '').trim());
+    if (sede) programarPulsoRapidoSede(sede, 2500);
+  }
+}
 
 // ==========================================================================
 // [MEMORIA PERSISTENTE DEL RADAR — CORRECCIÓN DEL PICO DE CUOTA EN CADA DEPLOY]
@@ -519,33 +614,12 @@ async function runExpressAssignment() {
       const data = await res.json();
       const contacts = data.contacts || [];
 
-      // [ORDEN DE ATENCION — DEFECTO CORREGIDO: EL MAS ANTIGUO PRIMERO]
-      // GHL devuelve la lista por `date_updated` DESCENDENTE (el mas NUEVO
-      // primero). Procesando en ese orden, cada mensaje nuevo ADELANTA a los
-      // viejos y los leads de primera hora quedan STARVADOS: es exactamente el
-      // sintoma reportado ("mensajes de las 10 AM recien asignados por la tarde").
-      //
-      // Ahora se ordena asi:
-      //   1. SIN PROPIETARIO primero (nadie los esta atendiendo).
-      //   2. Dentro de cada grupo, el MAS ANTIGUO primero (FIFO: ningun lead se
-      //      queda atras, sin importar cuanto trafico siga entrando).
-      contacts.sort((a, b) => {
-        const ua = a.isUnassigned ? 0 : 1;
-        const ub = b.isUnassigned ? 0 : 1;
-        if (ua !== ub) return ua - ub;
-        return new Date(a.dateUpdated || a.dateAdded).getTime() - new Date(b.dateUpdated || b.dateAdded).getTime();
-      });
-
       // Capturar también actividad reciente en conversaciones (Facebook Messenger / DM)
       // [SEÑAL DE ACTIVIDAD REAL] Se guarda la FECHA DEL ÚLTIMO MENSAJE por contacto.
-      // Es el ÚNICO dato que refleja que el LEAD escribió: el `dateUpdated` del
-      // contacto lo mueve CUALQUIER escritura (el backfill, el re-llenado, el sales
-      // bridge, el propio radar...), así que usarlo como señal provoca reprocesos en
-      // cadena. Verificado en producción: contactos ruteados 15 veces en 20 minutos.
       const ultimoMensajePorContacto = new Map();
       const ultimoTipoMsgPorContacto = new Map();
       try {
-        const convUrl = `https://services.leadconnectorhq.com/conversations/search?locationId=${loc.id}&limit=100`;
+        const convUrl = `https://services.leadconnectorhq.com/conversations/search?locationId=${loc.id}&limit=60&sort=desc&sortBy=last_message_date`;
         const convRes = await fetchWithRetry(convUrl, { headers: { ...loc.headers, 'Version': '2021-04-15' } });
         if (convRes.status === 200) {
           const convData = await convRes.json();
@@ -572,23 +646,21 @@ async function runExpressAssignment() {
         }
       } catch (cErr) {}
 
-      // [PARALELISMO ADAPTATIVO DEL RADAR — ESTABILIDAD + LATENCIA MINIMA]
-      // Procesar EN SERIE no daba abasto: con vTiger a ~10 s por consulta, 60
-      // contactos tomaban ~30 min y la guarda bloqueaba los siguientes disparos
-      // (~120 contactos/hora). Pero subir el paralelismo a 3 de forma FIJA tiene
-      // un costo: el gate de vTiger tiene 3 slots COMPARTIDOS y el radar podria
-      // acapararlos todos, dejando al 2do nivel sin avanzar.
-      //
-      // Solucion estable para ambos: el radar usa 3 slots SOLO cuando tiene
-      // backlog real (el lead mas antiguo que atendio supera el umbral). Si esta
-      // al dia, baja a 2 y le deja SIEMPRE un slot de vTiger al backfill. Asi el
-      // primer nivel mantiene latencia minima cuando hace falta, sin matar de
-      // hambre al segundo.
+      // [PRIORIDAD CHATS EN VIVO] Ordenar DESPUÉS de fusionar conversaciones:
+      // primero chats con mensaje reciente (más nuevo primero para mínima latencia en vistas).
+      contacts.sort((a, b) => {
+        const ma = ultimoMensajePorContacto.get(a.id) || 0;
+        const mb = ultimoMensajePorContacto.get(b.id) || 0;
+        if ((ma > 0) !== (mb > 0)) return mb > 0 ? 1 : -1;
+        if (ma > 0 && mb > 0) return mb - ma;
+        return new Date(b.dateUpdated || b.dateAdded || 0).getTime() - new Date(a.dateUpdated || a.dateAdded || 0).getTime();
+      });
+
       const UMBRAL_BACKLOG_MIN = Math.min(Math.max(parseInt(process.env.RADAR_BACKLOG_MIN || '20', 10) || 20, 5), 240);
       const retrasoPrevio = Number(global.radarRetrasoMaxMin) || 0;
       const CONCURRENCIA_RADAR = retrasoPrevio > UMBRAL_BACKLOG_MIN
-        ? Math.min(Math.max(parseInt(process.env.RADAR_CONCURRENCY || '3', 10) || 3, 1), 6)   // con backlog: drena rapido
-        : Math.min(Math.max(parseInt(process.env.RADAR_CONCURRENCY_RELAX || '2', 10) || 2, 1), 6); // al dia: deja un slot al 2do nivel
+        ? Math.min(Math.max(parseInt(process.env.RADAR_CONCURRENCY || '5', 10) || 5, 1), 6)
+        : Math.min(Math.max(parseInt(process.env.RADAR_CONCURRENCY_RELAX || '4', 10) || 4, 1), 6);
 
       for (let i = 0; i < contacts.length; i += CONCURRENCIA_RADAR) {
         const grupo = contacts.slice(i, i + CONCURRENCIA_RADAR);
@@ -696,33 +768,23 @@ async function runExpressAssignment() {
           try {
             const result = await routeChatByContact(contact.id, true, false, { locationId: loc.id, headers: loc.headers, origen: 'radar', mensajeMs: ultimoMensajePorContacto.get(contact.id) || 0 });
 
-            // Si GHL devolvió 500/502 o requiere reintento de indexación, NO guardamos en el mapa para que se reintente en el próximo ciclo
+            // Si GHL devolvió 500/502 o requiere reintento de indexación, backoff progresivo (5s -> 15s -> 60s)
             if (result === 'RETRY' || result === 'RETRY_INDEXING') {
-              // [FIX 2026-11-26 — BACKOFF] Se reintenta, pero cada 90 s (no cada 5 s).
-              retryBackoff.set(contact.id, Date.now() + RETRY_BACKOFF_MS);
-              console.log(`[${timeStr}] [Worker 1] [RETRY] Contacto ${contact.id} reintento programado en ${Math.round(RETRY_BACKOFF_MS/1000)}s (Status: ${result}).`);
+              const waitMs = programarRetryProgresivo(contact.id);
+              console.log(`[${timeStr}] [Worker 1] [RETRY] Contacto ${contact.id} reintento programado en ${Math.round(waitMs/1000)}s (Status: ${result}).`);
             } else {
-              // [ANTI-BUCLE] Se guarda CUÁNDO lo procesamos NOSOTROS (no el
-              // `dateUpdated` del contacto, que nuestra propia escritura modifica).
-              // Es lo que rompe el bucle infinito de reprocesamiento.
-              //
-              // [FIX 2026-11-26 — ETIQUETAS GARANTIZADAS] Antes se marcaba SIEMPRE,
-              // incluso cuando el ruteo devolvía UNCHANGED SIN haber puesto proveedor
-              // (p.ej. si no resolvió la página en ese instante). Resultado: el chat
-              // quedaba sin etiqueta y el radar NUNCA lo volvía a intentar.
-              // Ahora: un contacto RECIENTE (<2h) sin etiqueta `prov-*` NO se marca,
-              // así el radar lo reintenta hasta que quede etiquetado (vistas limpias).
               const tagsList = (contact.tags || []).map(t => String(t).toLowerCase());
               const tieneProv = tagsList.some(t => t.startsWith('prov-'));
               const edadMs = Date.now() - new Date(contact.dateAdded || 0).getTime();
               const esReciente = Number.isFinite(edadMs) && edadMs < 2 * 60 * 60 * 1000;
               if (result === 'SUCCESS' || result === 'SKIPPED_SYSTEM_MESSAGE' || tieneProv || !esReciente) {
-                processedContactTimestamps.set(contact.id, Date.now());
+                retryAttempts.delete(contact.id);
+                retryBackoff.delete(contact.id);
+                processedContactTimestamps.set(contact.id, Math.max(Date.now(), ultimoMensajePorContacto.get(contact.id) || 0));
                 stats.contactsProcessed++;
               } else {
-                // [FIX 2026-11-26 — BACKOFF] Pendiente de etiqueta: se reintenta en 90 s.
-                retryBackoff.set(contact.id, Date.now() + RETRY_BACKOFF_MS);
-                console.warn(`[${timeStr}] [Worker 1] [SIN-PROVEEDOR] ${contact.id} ruteado sin prov-*; reintento en ${Math.round(RETRY_BACKOFF_MS/1000)}s.`);
+                const waitMs = programarRetryProgresivo(contact.id);
+                console.warn(`[${timeStr}] [Worker 1] [SIN-PROVEEDOR] ${contact.id} ruteado sin prov-*; reintento en ${Math.round(waitMs/1000)}s.`);
               }
             }
           } catch (oneErr) {
@@ -1537,10 +1599,15 @@ app.post('/webhook/chat-router', async (req, res) => {
       return;
     }
 
-    // Llamar al Agente 3 de forma asíncrona inmediata
+    // Llamar al Agente 3 de forma asíncrona inmediata (+ reintento rápido a los 4s si GHL aún no indexó)
     setImmediate(async () => {
       try {
-        await routeChatByContact(contactId, true, false, { ...(targetLoc ? { locationId: targetLoc } : {}), origen: 'limpiador-bandejas' });
+        const resChat = await routeChatByContact(contactId, true, false, { ...(targetLoc ? { locationId: targetLoc } : {}), origen: 'limpiador-bandejas' });
+        if (resChat === 'RETRY' || resChat === 'RETRY_INDEXING') {
+          setTimeout(() => {
+            routeChatByContact(contactId, true, false, { ...(targetLoc ? { locationId: targetLoc } : {}), origen: 'limpiador-bandejas' }).catch(() => {});
+          }, 4000);
+        }
       } catch (rErr) {
         console.error("[Chat Router Webhook Error]:", rErr.message);
       }
@@ -1591,6 +1658,7 @@ app.post('/webhook/meta', (req, res) => {
     processMetaWebhook(payload).catch(err => {
       console.error('[Meta Webhook Receptor Error]:', err.message);
     });
+    dispararPulsosDesdePayloadMeta(payload);
   });
 });
 
@@ -1623,6 +1691,7 @@ app.post('/webhook/meta/leadgen', (req, res) => {
     const esLeadgen = entries.some(e => Array.isArray(e.changes) && e.changes.some(ch => ch.field === 'leadgen' || ch.field === 'lead'));
     if (esMessaging) {
       processMetaWebhook(payload).catch(err => console.error('[Meta Webhook Receptor Error]:', err.message));
+      dispararPulsosDesdePayloadMeta(payload);
     }
     if (esLeadgen || !esMessaging) {
       procesarLeadgen(payload).catch(err => console.error('[Leadgen Webhook Error]:', err.message));
