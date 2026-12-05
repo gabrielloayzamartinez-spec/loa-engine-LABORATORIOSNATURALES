@@ -361,13 +361,27 @@ export const TENANT_SCOPED_MODULES = Object.keys(TENANT_ISOLATION_STRATEGY);
  *
  * @returns {{ safe: boolean, module: string|null, reason: string|null }}
  */
-export function assertTenantIsolation(sql = '', { inheritedSede = null } = {}) {
+export function assertTenantIsolation(sql = '', { inheritedSede = null, allowRoutingLookup = false } = {}) {
   const statement = String(sql);
   const match = /FROM\s+([A-Za-z_]+)/i.exec(statement);
   const module = match ? match[1] : null;
 
   if (!module || !TENANT_SCOPED_MODULES.includes(module)) {
     return { safe: true, module, reason: null }; // módulos globales (ej. Users): sin sede
+  }
+
+  // [NIVEL 3 ORDER TAIL — METADATOS DE ENRUTAMIENTO SIN PII NI MONTOS]
+  // Permite exclusivamente leer cursores de SalesOrder (id, contact_id, modifiedtime)
+  // y resolver la sede (id, cf_3451, cf_3590) de esos contact_id para despacharlos a
+  // su worker aislado por subcuenta. Cualquier SELECT * o campo financiero sigue bloqueado.
+  if (allowRoutingLookup) {
+    const esCursorOrden = module === VTIGER_MODULES.SALES_ORDER
+      && /^\s*SELECT\s+(?:id\s*,\s*contact_id\s*,\s*)?modifiedtime\s+FROM\s+SalesOrder\b/i.test(statement);
+    const esLookupSedeContacto = module === VTIGER_MODULES.CONTACTS
+      && /^\s*SELECT\s+id\s*,\s*cf_3451\s*,\s*cf_3590\s+FROM\s+Contacts\s+WHERE\s+id\s*=/i.test(statement);
+    if (esCursorOrden || esLookupSedeContacto) {
+      return { safe: true, module, reason: null, routingLookup: true };
+    }
   }
 
   const strategy = TENANT_ISOLATION_STRATEGY[module];
@@ -809,7 +823,7 @@ export function getVtigerCircuit() {
  *        debe abortar: el trabajo avanza por cursor y puede permitirse esperar.
  * @returns {Promise<Array>} filas devueltas por vTiger
  */
-export async function query(queryStr, { context = 'query', maxAttempts = MAX_ATTEMPTS, allowAggregate = false, inheritedSede = null, timeoutMs = REQUEST_TIMEOUT_MS } = {}) {
+export async function query(queryStr, { context = 'query', maxAttempts = MAX_ATTEMPTS, allowAggregate = false, allowRoutingLookup = false, inheritedSede = null, timeoutMs = REQUEST_TIMEOUT_MS } = {}) {
   const { url } = assertCredentials();
   const endpoint = `${url.replace(/\/$/, '')}/webservice.php`;
   let cleanQuery = String(queryStr || '').trim();
@@ -830,7 +844,7 @@ export async function query(queryStr, { context = 'query', maxAttempts = MAX_ATT
   // tratamiento/campaña), siempre etiquetando el origen por sede y NUNCA para
   // datos que se propaguen a un GHL.
   if (!allowAggregate) {
-    const isolation = assertTenantIsolation(cleanQuery, { inheritedSede });
+    const isolation = assertTenantIsolation(cleanQuery, { inheritedSede, allowRoutingLookup });
     if (!isolation.safe) {
       recordAuditEvent({
         type: 'SEDE_LOCK_VIOLATION',

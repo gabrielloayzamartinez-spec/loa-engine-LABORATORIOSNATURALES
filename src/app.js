@@ -415,6 +415,11 @@ async function ejecutarPulsoRapidoSede(sedeId) {
       if (!msgMs || !esDeHoyLima(msgMs)) continue;
       const procesadoEn = processedContactTimestamps.get(cv.contactId) || 0;
       if (msgMs <= procesadoEn) continue;
+      // Si ya fue ruteado y el último mensaje es saliente (asesor/bot), no re-rutear.
+      if (procesadoEn > 0 && String(cv.lastMessageDirection || '').toLowerCase() === 'outbound') {
+        processedContactTimestamps.set(cv.contactId, Math.max(procesadoEn, msgMs));
+        continue;
+      }
       if ((retryBackoff.get(cv.contactId) || 0) > Date.now()) continue;
       pendientes.push({ contactId: cv.contactId, msgMs });
     }
@@ -618,6 +623,7 @@ async function runExpressAssignment() {
       // [SEÑAL DE ACTIVIDAD REAL] Se guarda la FECHA DEL ÚLTIMO MENSAJE por contacto.
       const ultimoMensajePorContacto = new Map();
       const ultimoTipoMsgPorContacto = new Map();
+      const ultimaDirMsgPorContacto = new Map();
       try {
         const convUrl = `https://services.leadconnectorhq.com/conversations/search?locationId=${loc.id}&limit=60&sort=desc&sortBy=last_message_date`;
         const convRes = await fetchWithRetry(convUrl, { headers: { ...loc.headers, 'Version': '2021-04-15' } });
@@ -630,6 +636,8 @@ async function runExpressAssignment() {
               ultimoMensajePorContacto.set(cv.contactId, fechaMsg);
               const tp = String(cv.lastMessageType || cv.type || '').toLowerCase();
               if (tp) ultimoTipoMsgPorContacto.set(cv.contactId, tp);
+              const dir = String(cv.lastMessageDirection || '').toLowerCase();
+              if (dir) ultimaDirMsgPorContacto.set(cv.contactId, dir);
             }
             const existing = contacts.find(c => c.id === cv.contactId);
             if (!existing) {
@@ -757,6 +765,12 @@ async function runExpressAssignment() {
           const tipoConv = ultimoTipoMsgPorContacto.get(contact.id) || '';
           if (/sms|twilio|whatsapp|wsp|type_custom_provider|custom[-_ ]?provider|waba|email|type_email/.test(tipoConv)) {
             processedContactTimestamps.set(contact.id, Math.max(Date.now(), mensajeMs));
+            return;
+          }
+          // [ANTI-REPROCESO OUTBOUND] Si ya ruteamos este contacto hoy y el último mensaje
+          // es saliente (respuesta del asesor o bot), no gastar llamadas re-evaluándolo.
+          if (procesadoEn > 0 && ultimaDirMsgPorContacto.get(contact.id) === 'outbound') {
+            processedContactTimestamps.set(contact.id, Math.max(procesadoEn, mensajeMs));
             return;
           }
 
@@ -2681,6 +2695,10 @@ async function reprocesarConversacionesDesde(desdeMs) {
           // ciclo de 10 min no repite trabajo ni satura vTiger.
           const procesadoEn = procesadosDelDia.get(cv.contactId) || 0;
           if (t <= procesadoEn) continue;
+          if (procesadoEn > 0 && String(cv.lastMessageDirection || '').toLowerCase() === 'outbound') {
+            procesadosDelDia.set(cv.contactId, Math.max(procesadoEn, t));
+            continue;
+          }
 
           try {
             const r = await routeChatByContact(cv.contactId, true, false, { locationId: loc.id, headers: loc.headers, origen: 'trabajo-del-dia', mensajeMs: t });
@@ -2860,8 +2878,18 @@ app.get('/api/nivel3/estado', async (req, res) => {
 app.post('/api/nivel3/tail', async (req, res) => {
   try {
     const limite = parseInt(req.query.limite || '25', 10);
-    const r = await runNivel3Tail({ limite });
-    res.json({ ok: true, ...r });
+    const depsTail = {
+      encolar: (p) => encolarContacto({
+        sede: p.sede,
+        vtigerId: p.id,
+        modifiedtime: p.modifiedtime,
+        prioridad: 1,
+        origen: p.motivo || 'nivel3'
+      })
+    };
+    const r = await runNivel3Tail({ limite, deps: depsTail });
+    const ordenes = await runNivel3OrderTail({ limite: Math.max(limite, 20), deps: depsTail });
+    res.json({ ok: true, ...r, ordenes });
   } catch (err) {
     res.status(500).json({ ok: false, error: err.message });
   }
@@ -3670,8 +3698,19 @@ export function registerBackgroundSchedulers() {
 
       // [NIVEL 3 — ÓRDENES] Una venta nueva puede no tocar el `modifiedtime` del
       // contacto en el mismo instante; este carril vigila SalesOrder y encola el
-      // contacto de la orden (compras, fechas, monto, recompra).
-      runNivel3OrderTail({ limite: envInt('NIVEL3_LOTE_ORDENES', 20) })
+      // contacto de la orden hacia el worker real de su subcuenta (encolarContacto).
+      runNivel3OrderTail({
+        limite: envInt('NIVEL3_LOTE_ORDENES', 20),
+        deps: {
+          encolar: (p) => encolarContacto({
+            sede: p.sede,
+            vtigerId: p.id,
+            modifiedtime: p.modifiedtime,
+            prioridad: 1,
+            origen: p.motivo || 'orden'
+          })
+        }
+      })
         .then(o => {
           if (o.encolados > 0) console.log(`[NIVEL3-ORDENES] ${o.encolados} ventas encoladas al contacto (${o.ordenes} órdenes leídas).`);
           if (o.saltos?.length) console.warn(`[NIVEL3-ORDENES] Cursor saltado por atraso de ${o.saltos[0].atrasoMin} min.`);
@@ -3962,6 +4001,10 @@ export function registerBackgroundSchedulers() {
   let buyersBackfillTopeCicloMs = 90 * 60 * 1000;
 
   timers.push(setInterval(() => {
+    // [INTERRUPTOR DE HISTÓRICO] Debe evaluarse ANTES de levantar buyersBackfillCorriendo:
+    // antes quedaba en true al salir temprano y disparaba BUYERS_BACKFILL_WATCHDOG en falso.
+    if (String(process.env.N2_HISTORICO_ENABLED || 'true').toLowerCase() === 'false') return;
+
     // [15/10] El backfill YA NO comparte el turno del nivel 2: order-history (cada 15
     // min, ciclo de varios minutos) y sales-bridge lo MONOPOLIZABAN y dejaban al
     // backfill sin turno durante horas (estancado sin vTiger roto). El backfill tiene
@@ -3985,7 +4028,6 @@ export function registerBackgroundSchedulers() {
     // [NIVEL 2A] El backfill histórico toma el turno de SU carril. Antes corría
     // fuera del ciclo operativo y competía con el refill/curador por la misma cuota;
     // ahora el carril B (reconciliación) cede ante él y el trabajo se reparte.
-    if (String(process.env.N2_HISTORICO_ENABLED || 'true').toLowerCase() === 'false') return;
     if (!tomarTurno('backfill-compradores', CARRILES_N2.HISTORICO)) {
       buyersBackfillCorriendo = false;
       return;

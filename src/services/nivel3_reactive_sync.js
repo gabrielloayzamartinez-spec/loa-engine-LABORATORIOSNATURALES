@@ -185,12 +185,21 @@ export async function procesarCambioVtiger(payload = {}, deps = {}) {
   limpiarDedupe();
 
   // Lectura puntual acotada por OFICINA ACTUAL (cf_3590): el cambio se publica en la
-  // subcuenta donde el contacto está HOY. Con cf_3451, un contacto reasignado no se
-  // encontraba y el cambio se perdía en silencio.
-  const q = `SELECT ${VTIGER_CONTACT_SELECT} FROM Contacts WHERE ${VTIGER_FIELDS.ID} = '${id.replace(/[^A-Za-z0-9]/g, '')}'${sedeActualClause(sede)};`;
+  // subcuenta donde el contacto está HOY. Si es un contacto histórico con cf_3590 vacío,
+  // cae a cf_3451 verificando que no haya sido mudado a otra sede.
+  const safeId = id.replace(/[^A-Za-z0-9]/g, '');
+  const q = `SELECT ${VTIGER_CONTACT_SELECT} FROM Contacts WHERE ${VTIGER_FIELDS.ID} = '${safeId}'${sedeActualClause(sede)};`;
   let filas = [];
   try {
     filas = await query(q, { context: 'nivel3-sync' }) || [];
+    if (filas.length === 0) {
+      const qFallback = `SELECT ${VTIGER_CONTACT_SELECT} FROM Contacts WHERE ${VTIGER_FIELDS.ID} = '${safeId}' AND ${VTIGER_FIELDS.SEDE} = '${sede}';`;
+      const candidatas = await query(qFallback, { context: 'nivel3-sync-fallback' }) || [];
+      filas = candidatas.filter(f => {
+        const actual = String(f.cf_3590 || '').toUpperCase().trim();
+        return !actual || actual === sede;
+      });
+    }
   } catch (err) {
     contadores.errores++;
     ultimoError = err.message;
@@ -205,11 +214,10 @@ export async function procesarCambioVtiger(payload = {}, deps = {}) {
     yaProcesado: dedupe.has(clave),
     hayCuota: hayCuota(sede),
     existeRegistro: Boolean(registro),
-    // [COOLDOWN] Ni el motor reactivo ni el propio N3 deben reescribir el mismo
-    // contacto dos veces en COOLDOWN_MIN minutos: un asesor guardando 10 veces la
-    // misma ficha genera 10 cambios de `modifiedtime` y una sola sincronización basta.
+    // [COOLDOWN] `enCooldown` (estaEnCooldown) es async: DEBE llevar `await` (sin await,
+    // Boolean(Promise) era siempre true y omitía el 100% de los cambios de Nivel 3).
     enCooldown: Boolean(registro) && (
-      Boolean(enCooldown(id, phone)) ||
+      Boolean(await enCooldown(id, phone)) ||
       (cooldownMs > 0 && (Date.now() - (ultimaSync.get(id) || 0) < cooldownMs))
     )
   });
@@ -224,7 +232,16 @@ export async function procesarCambioVtiger(payload = {}, deps = {}) {
   }
 
   try {
-    const resultado = await sincronizar(registro, { permitirLead: true });
+    // Si viene disparado por una SalesOrder recién creada y vTiger aún no recalculó
+    // `spl_num_compras`, promovemos a al menos 1 compra para que `syncVtigerContactDual`
+    // ejecute su Paso 3 (`syncContactOrderHistory`), que valida las órdenes reales.
+    const esEventoOrden = payload.motivo === 'orden';
+    const comprasActuales = parseInt(registro.spl_num_compras || '0', 10) || 0;
+    const registroEfectivo = (esEventoOrden && comprasActuales <= 0)
+      ? { ...registro, spl_num_compras: '1', cf_1876: 'CONVERTIDO' }
+      : registro;
+
+    const resultado = await sincronizar(registroEfectivo, { permitirLead: true });
     dedupe.set(clave, Date.now());
     ultimaSync.set(id, Date.now());
     // Poda del mapa de cooldown (memoria acotada).
@@ -425,22 +442,17 @@ export async function runNivel3OrderTail({ limite = 20, deps = {} } = {}) {
   let cursor = await leerCursorOrdenesDe();
   if (!cursor) {
     const qAncla = 'SELECT modifiedtime FROM SalesOrder ORDER BY modifiedtime DESC LIMIT 1;';
-    const ultima = (await query(qAncla, { context: 'nivel3-orden-ancla', inheritedSede: 'PALACIOS' }))?.[0];
+    const ultima = (await query(qAncla, { context: 'nivel3-orden-ancla', allowRoutingLookup: true }))?.[0];
     if (ultima?.modifiedtime) await guardarCursorOrdenesDe(ultima.modifiedtime);
     resumen.ancla = ultima?.modifiedtime || null;
     return resumen;
   }
 
   const n = Math.min(Math.max(parseInt(limite, 10) || 20, 1), 100);
-  // [FRONTERA N1/N2 — 27/11] La VENTA de HOY es trabajo del Nivel 2 (mañana).
-  // El Nivel 1 atiende el día en calidad de CONTACTO (número obtenido, etiquetas,
-  // segmentación). Una orden de venta registrada hoy llena más CF en vTiger, pero
-  // esos CF se reflejan al día siguiente: se corta en el inicio del día de Lima.
-  // Así el equipo ve "hoy" sin que una venta a medio registrar le mueva la ficha.
   const cortarHoy = String(process.env.N3_CORTAR_ORDENES_HOY || 'false').toLowerCase() === 'true';
   const clausulaCorteHoy = cortarHoy ? ` AND modifiedtime < '${fechaLimaISO(new Date())} 00:00:00'` : '';
   const q = `SELECT id, contact_id, modifiedtime FROM SalesOrder WHERE modifiedtime > '${cursor.replace(/'/g, '')}'${clausulaCorteHoy} ORDER BY modifiedtime ASC LIMIT ${n};`;
-  const ordenes = await query(q, { context: 'nivel3-ordenes', inheritedSede: 'PALACIOS' }) || [];
+  const ordenes = await query(q, { context: 'nivel3-ordenes', allowRoutingLookup: true }) || [];
   resumen.ordenes = ordenes.length;
   if (ordenes.length === 0) return resumen;
 
@@ -449,7 +461,7 @@ export async function runNivel3OrderTail({ limite = 20, deps = {} } = {}) {
   const lagMin = (Date.now() - fechaVtigerMs(ordenes[0].modifiedtime)) / 60000;
   if (lagMin > MAX_ATRASO_MIN) {
     const qAhora = 'SELECT modifiedtime FROM SalesOrder ORDER BY modifiedtime DESC LIMIT 1;';
-    const ahora = (await query(qAhora, { context: 'nivel3-orden-jump', inheritedSede: 'PALACIOS' }))?.[0];
+    const ahora = (await query(qAhora, { context: 'nivel3-orden-jump', allowRoutingLookup: true }))?.[0];
     if (ahora?.modifiedtime) await guardarCursorOrdenesDe(ahora.modifiedtime);
     resumen.saltos.push({ atrasoMin: Math.round(lagMin), nuevoCursor: ahora?.modifiedtime || null });
     recordAuditEvent({
@@ -467,7 +479,7 @@ export async function runNivel3OrderTail({ limite = 20, deps = {} } = {}) {
   const sedePorContacto = new Map();
   if (contactIds.length) {
     const cond = contactIds.slice(0, 40).map(id => `id = '${id.replace(/[^A-Za-z0-9]/g, '')}'`).join(' OR ');
-    const filas = await query(`SELECT id, cf_3451, cf_3590 FROM Contacts WHERE ${cond};`, { context: 'nivel3-orden-sede' }) || [];
+    const filas = await query(`SELECT id, cf_3451, cf_3590 FROM Contacts WHERE ${cond};`, { context: 'nivel3-orden-sede', allowRoutingLookup: true }) || [];
     for (const f of filas) {
       const sede = String(f.cf_3590 || f.cf_3451 || '').toUpperCase().trim();
       if (VTIGER_SEDES_VALIDAS.includes(sede)) sedePorContacto.set(String(f.id), sede);
@@ -523,8 +535,10 @@ export async function reiniciarCursoresN3() {
     cursorMemoria.delete(sede);
     try { await store.set(`${CURSOR_PREFIX}${sede}`, null); } catch { /* noop */ }
   }
+  ordenCursorMemoria = null;
+  try { await store.set(ORDEN_CURSOR_KEY, null); } catch { /* noop */ }
   dedupe.clear();
-  return { ok: true, mensaje: 'Cursores N3 reiniciados; el próximo ciclo se ancla en el último cambio.' };
+  return { ok: true, mensaje: 'Cursores N3 (contactos y órdenes) reiniciados; el próximo ciclo se ancla en el último cambio.' };
 }
 
 /**

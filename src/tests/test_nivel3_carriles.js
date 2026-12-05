@@ -101,9 +101,43 @@ assert(sedeInvalida.accion === 'saltar', 'Una sede fuera de la allow-list se rec
 
 const enCooldown = await procesarCambioVtiger(
   { id: '12x5', sede: 'ROOSEVELT', modifiedtime: '2026-11-27 10:00:00' },
-  { ...depsBase, enCooldown: () => true }
+  { ...depsBase, enCooldown: async () => true }
 );
-assert(enCooldown.accion === 'saltar', 'Si el motor reactivo ya lo hizo, N3 no repite');
+assert(enCooldown.accion === 'saltar', 'Si el motor reactivo ya lo hizo (async true), N3 no repite');
+
+// [REGRESIÓN CRÍTICA] `estaEnCooldown` es async (devuelve Promise<boolean>).
+// Antes, `Boolean(enCooldown(id, phone))` sin `await` evaluaba `Boolean(Promise) === true`
+// y omitía el 100% de los contactos en producción.
+const fueraDeCooldownAsync = await procesarCambioVtiger(
+  { id: '12x6', sede: 'ROOSEVELT', modifiedtime: '2026-11-27 10:00:00' },
+  { ...depsBase, enCooldown: async () => false }
+);
+assert(fueraDeCooldownAsync.ok && fueraDeCooldownAsync.accion === 'sincronizar', 'Promise<false> en enCooldown SÍ sincroniza (no evalúa Promise como truthy)');
+
+// [ORDEN NUEVA SIN spl_num_compras RECALCULADO + FALLBACK cf_3451]
+let registroRecibidoPorSync = null;
+const ordenReciente = await procesarCambioVtiger(
+  { id: '12x7', sede: 'PALACIOS', modifiedtime: '2026-11-27 10:05:00', motivo: 'orden' },
+  {
+    ...depsBase,
+    enCooldown: async () => false,
+    query: async (q) => (q.includes("cf_3590 = 'PALACIOS'") ? [] : [{ id: '12x7', homephone: '9802519140', cf_3451: 'PALACIOS', cf_3590: '', spl_num_compras: '0', cf_1876: 'SIN VENTA' }]),
+    sincronizar: async (reg) => { registroRecibidoPorSync = reg; return { ok: true }; }
+  }
+);
+assert(ordenReciente.ok && ordenReciente.accion === 'sincronizar', 'Contacto histórico sin cf_3590 pero con cf_3451=PALACIOS se resuelve por fallback');
+assert(registroRecibidoPorSync?.spl_num_compras === '1' && registroRecibidoPorSync?.cf_1876 === 'CONVERTIDO', 'Evento motivo=orden promueve spl_num_compras=1 y CONVERTIDO para activar Order History');
+
+// Si cf_3590 apunta a OTRA sede, el fallback por cf_3451 NO lo filtra hacia la sede vieja (Sede-Shield intacto).
+const mudadoAOtraSede = await procesarCambioVtiger(
+  { id: '12x8', sede: 'PALACIOS', modifiedtime: '2026-11-27 10:06:00' },
+  {
+    ...depsBase,
+    enCooldown: async () => false,
+    query: async (q) => (q.includes("cf_3590 = 'PALACIOS'") ? [] : [{ id: '12x8', homephone: '9802519141', cf_3451: 'PALACIOS', cf_3590: 'BENAVIDES', spl_num_compras: '1' }])
+  }
+);
+assert(mudadoAOtraSede.accion === 'saltar', 'Contacto mudado a BENAVIDES (cf_3590) no se filtra a PALACIOS por cf_3451');
 
 // ---------------------------------------------------------------------------
 // 5. TAIL: ancla y avance de cursor

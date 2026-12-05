@@ -113,6 +113,12 @@ assert(assertTenantIsolation("SELECT * FROM SalesOrder WHERE amount > 0").safe =
 assert(assertTenantIsolation("SELECT * FROM SalesOrder WHERE contact_id = '12x1'").safe === false, 'Bloquea SalesOrder sin sede heredada declarada');
 assert(assertTenantIsolation("SELECT * FROM SalesOrder WHERE contact_id = '12x1'", { inheritedSede: 'PALACIOS' }).safe === true, 'Permite SalesOrder acotado por contacto con sede heredada válida');
 assert(assertTenantIsolation("SELECT * FROM SalesOrder WHERE contact_id = '12x1'", { inheritedSede: 'SEDE_FALSA' }).safe === false, 'Rechaza una sede heredada fuera de la allow-list');
+// [NIVEL 3 ORDER TAIL] allowRoutingLookup permite SOLO metadatos de cursor/sede (sin PII ni montos)
+assert(assertTenantIsolation('SELECT modifiedtime FROM SalesOrder ORDER BY modifiedtime DESC LIMIT 1;', { allowRoutingLookup: true }).safe === true, 'Permite ancla de cursor SalesOrder con allowRoutingLookup');
+assert(assertTenantIsolation("SELECT id, contact_id, modifiedtime FROM SalesOrder WHERE modifiedtime > '2026-12-05 00:00:00' ORDER BY modifiedtime ASC LIMIT 20;", { allowRoutingLookup: true }).safe === true, 'Permite tail de cursor SalesOrder (solo id, contact_id, modifiedtime) con allowRoutingLookup');
+assert(assertTenantIsolation("SELECT id, cf_3451, cf_3590 FROM Contacts WHERE id = '12x1';", { allowRoutingLookup: true }).safe === true, 'Permite resolución de sede por id de contacto con allowRoutingLookup');
+assert(assertTenantIsolation('SELECT * FROM SalesOrder ORDER BY modifiedtime DESC LIMIT 1;', { allowRoutingLookup: true }).safe === false, 'Bloquea SELECT * FROM SalesOrder incluso con allowRoutingLookup');
+assert(assertTenantIsolation("SELECT * FROM Contacts WHERE id = '12x1';", { allowRoutingLookup: true }).safe === false, 'Bloquea SELECT * FROM Contacts sin sede incluso con allowRoutingLookup');
 assert(TENANT_ISOLATION_STRATEGY.SalesOrder.mode === 'contactLink', 'SalesOrder declara estrategia contactLink (no posee cf_3451)');
 assert(TENANT_ISOLATION_STRATEGY.Contacts.mode === 'direct', 'Contacts declara estrategia direct (sí posee cf_3451)');
 
