@@ -594,8 +594,9 @@ export async function routeChatByContact(contactId, isLive = false, isDryRun = f
       contactTagsLow.filter(t => t.startsWith('pagina-')).length > 1 ||
       contactTagsLow.filter(t => t.startsWith('canal-')).length > 1 ||
       contactTagsLow.filter(t => t.startsWith('producto-')).length > 1;
+    const tieneDuenoIndebidoEnMeta = Boolean(contact.assignedTo) && fbMessages.length > 0;
     const tieneProvEnContacto = contactTagsLow.some(t => t.startsWith('prov-'));
-    if (!isDryRun && !tieneDuplicadoFamilia && yaAtendido(contactId, actividadMs) && tieneProvEnContacto) {
+    if (!isDryRun && !tieneDuplicadoFamilia && !tieneDuenoIndebidoEnMeta && yaAtendido(contactId, actividadMs) && tieneProvEnContacto) {
       console.log(`[Agente 3] [ARMONIZADOR] ${contactId} ya atendido para la actividad ${new Date(actividadMs || 0).toISOString()} (${origenRuteoActual}). Se evita el resto del trabajo.`);
       // [FIX 2026-11-26 — ANTI-BUCLE] Ya está atendido Y etiquetado: es una salida
       // definitiva, se refresca la marca para que el radar no lo re-seleccione.
@@ -640,7 +641,7 @@ export async function routeChatByContact(contactId, isLive = false, isDryRun = f
     // ya porta sus 4 etiquetas del contrato, cortamos aquí sin tocar Meta, vTiger ni PUT.
     const newestInboundMs = ultimoEntrante?.dateAdded ? new Date(ultimoEntrante.dateAdded).getTime() : 0;
     if (newestInboundMs > actividadMs) actividadMs = newestInboundMs;
-    if (!isDryRun && !tieneDuplicadoFamilia && mensajeMsEntrante === 0 && newestInboundMs > 0 && yaAtendido(contactId, newestInboundMs)) {
+    if (!isDryRun && !tieneDuplicadoFamilia && !tieneDuenoIndebidoEnMeta && mensajeMsEntrante === 0 && newestInboundMs > 0 && yaAtendido(contactId, newestInboundMs)) {
       const tiene4 = contactTagsLow.filter(t => t.startsWith('prov-')).length === 1
         && contactTagsLow.filter(t => t.startsWith('pagina-')).length === 1
         && contactTagsLow.filter(t => t.startsWith('canal-')).length === 1

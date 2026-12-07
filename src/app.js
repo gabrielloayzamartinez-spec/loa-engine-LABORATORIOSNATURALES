@@ -386,6 +386,16 @@ function programarRetryProgresivo(contactId) {
   return waitMs;
 }
 
+function convTieneContratoLimpio(cv) {
+  if (!cv || cv.assignedTo) return false;
+  const tags = Array.isArray(cv.tags) ? cv.tags.map(t => String(t).trim().toLowerCase()) : [];
+  if (!tags.length) return false;
+  return tags.filter(t => t.startsWith('prov-')).length === 1
+    && tags.filter(t => t.startsWith('pagina-')).length === 1
+    && tags.filter(t => t.startsWith('canal-')).length === 1
+    && tags.filter(t => t.startsWith('producto-')).length === 1;
+}
+
 // [PULSO INSTANTÁNEO DESDE META — BAJA LATENCIA 3-6s]
 // Cuando Meta notifica un mensaje nuevo (t=0.3s), disparamos un pulso acotado SOLO
 // para esa sede tras 2.5s (tiempo de indexación de GHL), con debounce por sede.
@@ -416,8 +426,8 @@ async function ejecutarPulsoRapidoSede(sedeId) {
       if (!msgMs || !esDeHoyLima(msgMs)) continue;
       const procesadoEn = processedContactTimestamps.get(cv.contactId) || 0;
       if (msgMs <= procesadoEn) continue;
-      // Si ya fue ruteado y el último mensaje es saliente (asesor/bot), no re-rutear.
-      if (procesadoEn > 0 && String(cv.lastMessageDirection || '').toLowerCase() === 'outbound') {
+      // Si ya fue ruteado, su contrato de 4 etiquetas + assignedTo=null está sano y el último mensaje es saliente, no re-rutear.
+      if (procesadoEn > 0 && String(cv.lastMessageDirection || '').toLowerCase() === 'outbound' && convTieneContratoLimpio(cv)) {
         processedContactTimestamps.set(cv.contactId, Math.max(procesadoEn, msgMs));
         continue;
       }
@@ -625,6 +635,7 @@ async function runExpressAssignment() {
       const ultimoMensajePorContacto = new Map();
       const ultimoTipoMsgPorContacto = new Map();
       const ultimaDirMsgPorContacto = new Map();
+      const contratoLimpioPorContacto = new Map();
       try {
         const convUrl = `https://services.leadconnectorhq.com/conversations/search?locationId=${loc.id}&limit=60&sort=desc&sortBy=last_message_date`;
         const convRes = await fetchWithRetry(convUrl, { headers: { ...loc.headers, 'Version': '2021-04-15' } });
@@ -639,6 +650,7 @@ async function runExpressAssignment() {
               if (tp) ultimoTipoMsgPorContacto.set(cv.contactId, tp);
               const dir = String(cv.lastMessageDirection || '').toLowerCase();
               if (dir) ultimaDirMsgPorContacto.set(cv.contactId, dir);
+              contratoLimpioPorContacto.set(cv.contactId, convTieneContratoLimpio(cv));
             }
             const existing = contacts.find(c => c.id === cv.contactId);
             if (!existing) {
@@ -768,9 +780,8 @@ async function runExpressAssignment() {
             processedContactTimestamps.set(contact.id, Math.max(Date.now(), mensajeMs));
             return;
           }
-          // [ANTI-REPROCESO OUTBOUND] Si ya ruteamos este contacto hoy y el último mensaje
-          // es saliente (respuesta del asesor o bot), no gastar llamadas re-evaluándolo.
-          if (procesadoEn > 0 && ultimaDirMsgPorContacto.get(contact.id) === 'outbound') {
+          // [ANTI-REPROCESO OUTBOUND] Solo salta si el contacto YA porta exactamente sus 4 etiquetas limpias y sin dueño indebido.
+          if (procesadoEn > 0 && ultimaDirMsgPorContacto.get(contact.id) === 'outbound' && contratoLimpioPorContacto.get(contact.id) === true) {
             processedContactTimestamps.set(contact.id, Math.max(procesadoEn, mensajeMs));
             return;
           }
@@ -2722,7 +2733,7 @@ async function reprocesarConversacionesDesde(desdeMs) {
           // ciclo de 10 min no repite trabajo ni satura vTiger.
           const procesadoEn = procesadosDelDia.get(cv.contactId) || 0;
           if (t <= procesadoEn) continue;
-          if (procesadoEn > 0 && String(cv.lastMessageDirection || '').toLowerCase() === 'outbound') {
+          if (procesadoEn > 0 && String(cv.lastMessageDirection || '').toLowerCase() === 'outbound' && convTieneContratoLimpio(cv)) {
             procesadosDelDia.set(cv.contactId, Math.max(procesadoEn, t));
             continue;
           }
