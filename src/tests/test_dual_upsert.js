@@ -611,6 +611,60 @@ assert(typeof SEDES_GATEWAY.ROOSEVELT === 'object' && SEDES_GATEWAY.ROOSEVELT.se
 assert(typeof SEDES_GATEWAY.PIURA === 'object' && SEDES_GATEWAY.PIURA.sedeId === 'PIURA', 'Piura existe en el gateway');
 assert(typeof SEDES_GATEWAY.ROOSEVELT.isConfigured === 'boolean' && typeof SEDES_GATEWAY.PIURA.isConfigured === 'boolean', 'Roosevelt y Piura declaran su estado de configuracion (isConfigured)');
 
+// ------------------------------------------------------------------------------
+// [TEST 16] Soberanía de Atribución Nivel 1 (Meta) frente a Nivel 3 (vTiger)
+// ------------------------------------------------------------------------------
+console.log('\n[TEST 16] Soberanía de atribución Nivel 1 frente a Nivel 3');
+const fieldsN1 = {
+  utmCampaign: 'ID_UTM_CAMP',
+  campanaOrigen: 'ID_CAMP_ORIGEN',
+  canalCaptacion: 'ID_CANAL_CAP',
+  origenCompra: 'ID_ORIGEN_COMPRA',
+  estadoComercial: 'ID_EST_COM'
+};
+const ghlConMetaViva = {
+  id: 'contact-form-live',
+  source: 'PALACIOS-IN_HOUSE-FB-MSGR-FORM-Potencia',
+  tags: ['prov-in-house', 'pagina-laboratorios-naturales-bio', 'canal-messenger-form', 'producto-potencia'],
+  customFields: [
+    { id: 'ID_UTM_CAMP', value: '🔵INHOUSE--PALACIOS -FM' },
+    { id: 'ID_CAMP_ORIGEN', value: '🔵INHOUSE--PALACIOS -FM' },
+    { id: 'ID_CANAL_CAP', value: 'FB-MSGR-FORM' }
+  ]
+};
+const vLeadReciente = {
+  id: '12x2910668',
+  homephone: '2109045961',
+  cf_3451: 'PALACIOS',
+  cf_3590: 'PALACIOS',
+  cf_2572: 'IN_HOUSE',
+  cf_3507: 'FORM',
+  cf_3472: 'PALACIOS-IN_HOUSE-FORM-Testosterona',
+  cf_2610: 'Testosterona',
+  cf_1876: 'SIN VENTA',
+  spl_num_compras: '0'
+};
+const payloadN3 = buildUpsertPayloads(vLeadReciente, {
+  incluirHistorial: true,
+  fieldIdsSede: fieldsN1,
+  ghlExistenteSede: ghlConMetaViva
+});
+const idsEnviados = payloadN3.operativa.customFields.map(c => c.id);
+assert(!idsEnviados.includes('ID_UTM_CAMP'), 'Nivel 3 NO pisa utmCampaign cuando GHL ya tiene campaña Meta viva');
+assert(!idsEnviados.includes('ID_CAMP_ORIGEN'), 'Nivel 3 NO pisa campanaOrigen cuando GHL ya tiene valor vivo');
+assert(!idsEnviados.includes('ID_CANAL_CAP'), 'Nivel 3 NO degrada canalCaptacion (FB-MSGR-FORM -> FORM)');
+assert(idsEnviados.includes('ID_ORIGEN_COMPRA'), 'Nivel 3 SÍ escribe origenCompra (su propio campo)');
+assert(payloadN3.operativa.source === undefined, 'Nivel 3 NO pisa source de Nivel 1 (PALACIOS-...)');
+
+const mergeVivo = mergeTagsPreservingStatus(ghlConMetaViva.tags, ['prov-in-house'], { tratamiento: 'Potencia' });
+assert(
+  mergeVivo.tags.includes('pagina-laboratorios-naturales-bio')
+    && mergeVivo.tags.includes('canal-messenger-form')
+    && mergeVivo.tags.includes('producto-potencia')
+    && mergeVivo.tags.includes('prov-in-house'),
+  'mergeTagsPreservingStatus conserva intactas las 4 etiquetas de contrato de Nivel 1'
+);
+
 console.log('\n==========================================================');
 console.log(` [METRICS] ${passed} pasadas, ${failed} fallidas`);
 console.log('==========================================================\n');

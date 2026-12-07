@@ -1010,6 +1010,20 @@ export function buildUpsertPayloads(vContact = {}, opts = {}) {
   const porIdMacro = valoresActuales(ghlExistenteCentral);
   const porIdSede = valoresActuales(ghlExistenteSede);
 
+  // [SOBERANÍA DE ATRIBUCIÓN NIVEL 1] Si el contacto en GHL ya tiene atribución viva
+  // escrita por Meta/Nivel 1 (`utmCampaign`, `campanaOrigen`, `canalCaptacion`), Nivel 2/3
+  // NO la sobreescribe con `cf_3472`/`cf_3507` de vTiger (evita degradar `FB-MSGR-FORM`
+  // a `FORM` o pisar el nombre real de la campaña Meta `🔵INHOUSE--PALACIOS -FM`).
+  const CAMPOS_ATRIBUCION_N1 = new Set(['utmCampaign', 'campanaOrigen', 'canalCaptacion']);
+  operativa.customFields = operativa.customFields.filter(c => {
+    if (!CAMPOS_ATRIBUCION_N1.has(c.nombre)) return true;
+    const actualGhl = porIdSede[c.id];
+    return actualGhl === undefined || actualGhl === null || String(actualGhl).trim() === '';
+  });
+  if (ghlExistenteSede && /^(PALACIOS|BENAVIDES|ROOSEVELT|PIURA)-/i.test(String(ghlExistenteSede.source || '').trim())) {
+    delete operativa.source;
+  }
+
   /**
    * Deja pasar SÓLO los campos que aportan avance. Un campo cuyo valor actual en
    * GHL ya es igual o más reciente que el de vTiger se descarta del payload, así
@@ -1189,9 +1203,32 @@ export function buildUpsertPayloads(vContact = {}, opts = {}) {
 export async function findContactByPhone(locationId, phone, headers) {
   if (!locationId || !phone) return null;
   const limpio = String(phone).replace(/\D/g, '');
+  if (limpio.length < 7) return null;
+  const last10 = limpio.slice(-10);
+  const e164 = normalizeToE164(phone) || (limpio.length === 10 ? `+1${limpio}` : `+${limpio}`);
+
+  // 1. [LLAVE PRIMARIA — CERO RETRASO DE INDEXACIÓN]
+  // `/contacts/search/duplicate` consulta directo la base por teléfono (50ms) sin esperar
+  // al índice full-text `?query=`. Evita falsos `null` en leads recién llegados de Meta.
+  try {
+    const dupRes = await ghlFetch(
+      `https://services.leadconnectorhq.com/contacts/search/duplicate?locationId=${locationId}&number=${encodeURIComponent(e164)}`,
+      { headers },
+      1,
+      'Dual Sync'
+    );
+    if (dupRes.status === 200) {
+      const dupData = await dupRes.json().catch(() => ({}));
+      if (dupData?.contact?.id) return dupData.contact;
+    }
+  } catch (err) {
+    console.warn(`[Dual Sync] [DUP-SEARCH-WARN] ${locationId}: ${err.message}`);
+  }
+
+  // 2. Respaldo por buscador de texto con los últimos 10 dígitos (sin el prefijo '1').
   try {
     const res = await ghlFetch(
-      `https://services.leadconnectorhq.com/contacts/?locationId=${locationId}&query=${limpio}`,
+      `https://services.leadconnectorhq.com/contacts/?locationId=${locationId}&query=${last10}`,
       { headers },
       1,
       'Dual Sync'
@@ -1202,8 +1239,7 @@ export async function findContactByPhone(locationId, phone, headers) {
     }
     const data = await res.json();
     const contactos = data.contacts || [];
-    // Se prefiere el que coincida por los últimos 10 dígitos (NANP).
-    return contactos.find(c => String(c.phone || '').replace(/\D/g, '').endsWith(limpio.slice(-10))) || contactos[0] || null;
+    return contactos.find(c => String(c.phone || '').replace(/\D/g, '').endsWith(last10)) || contactos[0] || null;
   } catch (err) {
     console.warn(`[Dual Sync] [SEARCH-WARN] ${locationId}: ${err.message}`);
     return null;
@@ -1232,10 +1268,24 @@ export async function upsertWithHistoryProtection(payload, ctx = {}) {
     return { ok: false, created: false, contactId: null, status: 0, error: 'locationId ausente', tagsPreservadas: [] };
   }
 
-  // Etiquetas: en un reingreso se preserva el estatus comercial y se promueve producto-desconocido si aplica.
-  const tagsActuales = (existente?.tags || []);
+  // [SOBERANÍA DE ETIQUETAS NIVEL 1 vs NIVEL 2/3]
+  // En GHL API v2, enviar `tags` dentro de `POST /contacts/upsert` REEMPLAZA toda la lista.
+  // - Si `existente` fue confirmado (leído por llave primaria), solo enviamos `body.tags`
+  //   cuando hay un cambio real (ej. promover producto-desconocido o agregar prov-* faltante),
+  //   conservando intactas `pagina-*`, `canal-*`, `producto-*`, `prov-*` y `sms-enviado`.
+  // - Si `existente` es null, JAMÁS enviamos `body.tags` en el upsert (evita borrar tags de
+  //   Nivel 1 ante cualquier carrera de milisegundos). Si GHL confirma `created === true`,
+  //   se añaden aditivamente con `POST /contacts/{id}/tags`.
+  const tagsActuales = Array.isArray(existente?.tags) ? existente.tags : [];
   const merged = mergeTagsPreservingStatus(tagsActuales, tagsNuevas, { tratamiento });
-  if (merged.tags.length > 0) body.tags = merged.tags;
+  if (existente?.id && merged.tags.length > 0) {
+    const setAct = new Set(tagsActuales.map(t => String(t).trim().toLowerCase()));
+    const setNew = new Set(merged.tags.map(t => String(t).trim().toLowerCase()));
+    const cambioReal = setAct.size !== setNew.size || [...setNew].some(t => !setAct.has(t));
+    if (cambioReal) body.tags = merged.tags;
+  } else {
+    delete body.tags;
+  }
 
   delete body.postalCode;
 
@@ -1305,6 +1355,17 @@ export async function upsertWithHistoryProtection(payload, ctx = {}) {
       : typeof data?.contact?.new === 'boolean'
         ? data.contact.new
         : !existente;
+    // Si es un contacto genuinamente nuevo creado por vTiger (no existía en GHL),
+    // añadimos `tagsNuevas` por vía aditiva (`POST /contacts/{id}/tags`) sin riesgo de pisar nada.
+    if (created && contactId && !existente?.id && merged.tags.length > 0) {
+      try {
+        await ghlFetch(`https://services.leadconnectorhq.com/contacts/${contactId}/tags`, {
+          method: 'POST',
+          headers: { ...headers, 'Version': '2021-07-28' },
+          body: JSON.stringify({ tags: merged.tags })
+        }, 1, 'Dual Sync');
+      } catch { /* no crítico: el contacto ya fue creado */ }
+    }
     return {
       ok: true,
       created,

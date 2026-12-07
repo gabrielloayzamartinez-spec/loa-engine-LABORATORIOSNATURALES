@@ -107,12 +107,14 @@ export const META_FORMS = {
   // ── CLICK2RING — BioNatural - Ultra (111906554968800) ──
   '1354871859460939': { sede: 'PALACIOS', pageId: '111906554968800', pageName: 'BioNatural - Ultra', proveedor: 'CLICK2RING', padecimiento: 'Potencia' },    // Formulario Testo NSG
   '1903817814330377': { sede: 'PALACIOS', pageId: '111906554968800', pageName: 'BioNatural - Ultra', proveedor: 'CLICK2RING', padecimiento: 'Potencia' },    // TESTO - FORM nuevo 1 - Muestra gratis
+  '1693698212271581': { sede: 'PALACIOS', pageId: '111906554968800', pageName: 'BioNatural - Ultra', proveedor: 'CLICK2RING', padecimiento: 'Potencia' },    // TESTO - Doble Verf - Muestra gratis
   '1239901822161257': { sede: 'PALACIOS', pageId: '111906554968800', pageName: 'BioNatural - Ultra', proveedor: 'CLICK2RING', padecimiento: 'Potencia' },    // FORM nuevo 1 - Muestra gratis
   '1957427481485253': { sede: 'PALACIOS', pageId: '111906554968800', pageName: 'BioNatural - Ultra', proveedor: 'CLICK2RING', padecimiento: 'Potencia' },    // 3. Formulario Mayor intención SMS NSG
   '1752097801950619': { sede: 'PALACIOS', pageId: '111906554968800', pageName: 'BioNatural - Ultra', proveedor: 'CLICK2RING', padecimiento: 'Potencia' },    // Formulario Máyor intención NSG
   '1778420702797949': { sede: 'PALACIOS', pageId: '111906554968800', pageName: 'BioNatural - Ultra', proveedor: 'CLICK2RING', padecimiento: 'Potencia' },    // Formulario Simple Más volumen NSG
 
   // ── EN CASA G — BioHealth Natural (1422379957628845) ──
+  '2032926874049586': { sede: 'PALACIOS', pageId: '1422379957628845', pageName: 'BioHealth Natural', proveedor: 'EN CASA G', padecimiento: 'Gastro' },   // FORMULARIO INMEDIATO - Gastro Regalo
   '1834476534550252': { sede: 'PALACIOS', pageId: '1422379957628845', pageName: 'BioHealth Natural', proveedor: 'EN CASA G', padecimiento: 'Gastro' },   // FORMULARIO - Gastro Regalo
   '1453487086750635': { sede: 'PALACIOS', pageId: '1422379957628845', pageName: 'BioHealth Natural', proveedor: 'EN CASA G', padecimiento: 'Gastro' },   // FORM - Gastro Regalo
 

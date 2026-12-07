@@ -399,9 +399,21 @@ export function buildOrderEnrichmentFields(ultimaOrden = {}, fieldIds = {}, numO
 async function findContactIdByPhone(locationId, phone, headers) {
   const limpio = String(phone || '').replace(/\D/g, '');
   if (!locationId || limpio.length < 7) return null;
+  const last10 = limpio.slice(-10);
+  const e164 = limpio.length === 10 ? `+1${limpio}` : `+${limpio}`;
+  try {
+    const dupRes = await ghlFetch(
+      `https://services.leadconnectorhq.com/contacts/search/duplicate?locationId=${locationId}&number=${encodeURIComponent(e164)}`,
+      { headers }, 1, 'Order History'
+    );
+    if (dupRes.status === 200) {
+      const dupData = await dupRes.json().catch(() => ({}));
+      if (dupData?.contact?.id) return dupData.contact.id;
+    }
+  } catch { /* fallback a búsqueda por texto */ }
   try {
     const res = await ghlFetch(
-      `https://services.leadconnectorhq.com/contacts/?locationId=${locationId}&query=${limpio}`,
+      `https://services.leadconnectorhq.com/contacts/?locationId=${locationId}&query=${last10}`,
       { headers }, 1, 'Order History'
     );
     if (res.status !== 200) {
@@ -411,7 +423,7 @@ async function findContactIdByPhone(locationId, phone, headers) {
     const data = await res.json();
     const contactos = data.contacts || [];
     // Coincidencia por los últimos 10 dígitos (NANP) para tolerar formatos.
-    const match = contactos.find(x => String(x.phone || '').replace(/\D/g, '').endsWith(limpio.slice(-10)));
+    const match = contactos.find(x => String(x.phone || '').replace(/\D/g, '').endsWith(last10));
     return match?.id || null;
   } catch (err) {
     console.warn(`[Order History] [SEARCH-WARN] ${err.message}`);

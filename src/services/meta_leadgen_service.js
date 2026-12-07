@@ -283,6 +283,40 @@ async function vincularEnSede(locationId, headers, phone, datos, sedeName) {
       return dataCreate?.contact?.id || null;
     } else {
       const errText = await resCreate.text().catch(() => '');
+      // [RECUPERACIÓN DE DUPLICADO POR CARRERA CON GHL NATIVO]
+      // Si GHL nativo de Facebook creó el contacto 0.5s antes y POST /contacts/ devuelve
+      // HTTP 400 con `meta.contactId`, recuperamos ese ID y aplicamos PUT no destructivo.
+      let dupContactId = null;
+      try {
+        const errJson = JSON.parse(errText);
+        dupContactId = errJson?.meta?.contactId || null;
+      } catch { /* no JSON */ }
+      if (dupContactId) {
+        try {
+          const getDup = await ghlFetch(`https://services.leadconnectorhq.com/contacts/${dupContactId}`, {
+            method: 'GET', headers
+          }, 1, 'LeadgenDup');
+          const dupContact = getDup.ok ? (await getDup.json())?.contact : null;
+          const dupTags = Array.isArray(dupContact?.tags) ? dupContact.tags : [];
+          const dupEsMsgrForm = dupTags.some(t => String(t).trim().toLowerCase() === 'canal-messenger-form');
+          const dupContrato = aplicarContratoEtiquetas({
+            actuales: dupTags,
+            proveedor: datos.proveedor ? etiquetaProveedor(datos.proveedor) : null,
+            pagina: datos.pageName ? etiquetaPagina(datos.pageName) : null,
+            canal: dupEsMsgrForm ? 'canal-messenger-form' : 'canal-forms',
+            producto: datos.tratamiento ? etiquetaProducto(datos.tratamiento) : null
+          });
+          const putBody = { tags: dupContrato.tags };
+          if (customFields.length) putBody.customFields = customFields;
+          await ghlFetch(`https://services.leadconnectorhq.com/contacts/${dupContactId}`, {
+            method: 'PUT', headers, body: JSON.stringify(putBody)
+          }, 1, 'LeadgenDup');
+          return dupContactId;
+        } catch (dupErr) {
+          console.warn(`[Leadgen] Error recuperando duplicado ${dupContactId} en ${sedeName}: ${dupErr.message}`);
+          return null;
+        }
+      }
       console.warn(`[Leadgen] Contacto no creado en ${sedeName} (HTTP ${resCreate.status}): ${errText}`);
       return null;
     }

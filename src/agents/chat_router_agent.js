@@ -678,13 +678,25 @@ export async function routeChatByContact(contactId, isLive = false, isDryRun = f
     const attrFormId = contact.lastAttributionSource?.formId
       || contact.attributionSource?.formId
       || (Array.isArray(contact.attributions) ? [...contact.attributions].reverse().find(a => a?.formId)?.formId : null);
+    const formClipoFieldId = resolveFormIdFieldId({ locationId: activeLocationId });
+    const cfFormIdEntry = formClipoFieldId && Array.isArray(contact.customFields)
+      ? contact.customFields.find(f => f?.id === formClipoFieldId)
+      : null;
+    const cfFormIdVal = String(cfFormIdEntry?.value ?? cfFormIdEntry?.field_value ?? '').trim();
+    const hasFormChannelTag = (contact.tags || []).some(t => {
+      const low = String(t).trim().toLowerCase();
+      return low === 'canal-forms' || low === 'canal-messenger-form';
+    });
     const isAutoFormLead = msgrFormInfo.isFormMessage
       || Boolean(attrFormId)
+      || (Boolean(cfFormIdVal) && allMessages.length === 0)
+      || (hasFormChannelTag && allMessages.length === 0)
       || Boolean((contact.tags || []).some(t => /^form-id-/i.test(String(t))));
 
     let formMeta = null;
     const tagForm = (contact.tags || []).map(String).find(t => /^form-id-(\d+)$/i.test(t));
     const formIdEarlyRaw = attrFormId
+      || cfFormIdVal
       || (tagForm ? tagForm.replace(/^form-id-/i, '') : (msgrFormInfo.formId || ''));
     if (isAutoFormLead) {
       formMeta = resolveFormMetaById(formIdEarlyRaw);
