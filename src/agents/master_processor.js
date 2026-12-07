@@ -509,12 +509,12 @@ export async function processMasterContact(contactInput, options = {}) {
     }
     if (pageTag) requiredTags.add(pageTag);
     if (touchTag) requiredTags.add(touchTag);
-    if (isMultipleClick) requiredTags.add('alerta-reingreso-pauta');
     if (totalAdClicks >= 4) requiredTags.add('alerta-bloqueo-pauta');
 
     requiredTags.delete('alerta-clic-spam');
+    requiredTags.delete('alerta-reingreso-pauta');
+    requiredTags.delete('doble-ingreso-publicitario');
     if (totalAdClicks < 4) requiredTags.delete('alerta-bloqueo-pauta');
-    if (totalAdClicks <= 1) requiredTags.delete('alerta-reingreso-pauta');
 
     for (const t of Array.from(requiredTags)) {
       if ((t.startsWith('pauta-reingreso-x') || t === 'pauta-clic-x1') && t !== touchTag) {

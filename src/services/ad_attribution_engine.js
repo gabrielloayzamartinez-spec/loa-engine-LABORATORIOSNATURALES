@@ -313,9 +313,6 @@ export async function auditAdAttribution(contactId, options = {}) {
     if (hasDoubleEntry && !currentTags.includes('pauta-doble-ingreso')) {
       newTags.push('pauta-doble-ingreso');
     }
-    if (reentriesCount > 0 && !currentTags.includes('alerta-reingreso-pauta')) {
-      newTags.push('alerta-reingreso-pauta');
-    }
     if (reentriesCount >= 3 && !currentTags.includes('alerta-bloqueo-pauta')) {
       newTags.push('alerta-bloqueo-pauta');
     }

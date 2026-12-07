@@ -75,10 +75,11 @@ for (const t of ['vtiger', 'vtiger-sincronizado', 'vtiger-status-vendido', 'form
                  'sin-telefono', 'no-compro', 'lead-caliente']) {
   assert(esEtiquetaRuido(t), `"${t}" debe considerarse ruido`);
 }
-for (const t of ['cliente-vtiger', 'prospecto-vtiger', 'compro', 'sin-telefono', 'lead-caliente', 'convertido']) {
-  assert(esEtiquetaRuido(t), `"${t}" debe considerarse ruido (el estado va en el CF)`);
+for (const t of ['cliente-vtiger', 'prospecto-vtiger', 'compro', 'sin-telefono', 'lead-caliente', 'convertido',
+                 'doble-ingreso-publicitario', 'alerta-reingreso-pauta', 'ia-jimena-atendiendo']) {
+  assert(esEtiquetaRuido(t), `"${t}" debe considerarse ruido (retirada del contrato)`);
 }
-for (const t of ['prov-ernesto', 'pagina-naturales-bionatural', 'canal-messenger', 'canal-messenger-form', 'canal-forms', 'producto-diabetes', 'sms-enviado', 'alerta-reingreso-pauta']) {
+for (const t of ['prov-ernesto', 'pagina-naturales-bionatural', 'canal-messenger', 'canal-messenger-form', 'canal-forms', 'producto-diabetes', 'sms-enviado']) {
   assert(!esEtiquetaRuido(t), `"${t}" NO es ruido (es una etiqueta de trabajo/protegida)`);
 }
 

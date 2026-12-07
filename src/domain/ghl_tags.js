@@ -53,9 +53,6 @@ const PROTEGIDAS_POR_DEFECTO = [
   'sms-enviado',
   'alerta-duplicado-clic',
   'alerta-duplicado-crm',
-  'doble-ingreso-publicitario',
-  'alerta-reingreso-pauta',
-  'ia-jimena-atendiendo',
   'workflow1-rescate-redes'
 ];
 

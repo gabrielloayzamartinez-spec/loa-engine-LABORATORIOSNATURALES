@@ -1786,10 +1786,7 @@ export async function routeChatByContact(contactId, isLive = false, isDryRun = f
       }
     }
 
-    if (isDoubleAdEntry) {
-      newTagsSet.add('doble-ingreso-publicitario');
-      newTagsSet.add('alerta-reingreso-pauta');
-    }
+    // [LIMPIEZA ETIQUETAS] doble-ingreso-publicitario y alerta-reingreso-pauta retiradas por decisión operativa.
 
  // F. PREPARAR CUSTOM FIELDS (FULL DATA STACK)
     const customFieldsToUpdate = [];
@@ -1991,7 +1988,6 @@ export async function routeChatByContact(contactId, isLive = false, isDryRun = f
     // No se usan sede-*, form-id-*, compro, lead-caliente, etc. (todo vive en CFs).
     const protectedAgregar = [];
     if (duplicateCount > 1) protectedAgregar.push('alerta-duplicado-clic');
-    if (isDoubleAdEntry) protectedAgregar.push('doble-ingreso-publicitario', 'alerta-reingreso-pauta');
 
     const proveedorDeLaPagina = getPageMatrixEntry(targetPageId)?.proveedor || null;
     const contrato = aplicarContratoEtiquetas({
