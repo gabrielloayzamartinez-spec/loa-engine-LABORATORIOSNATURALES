@@ -247,8 +247,9 @@ async function vincularEnSede(locationId, headers, phone, datos, sedeName) {
   });
 
   // Si el contacto ya existe en GHL, actualizamos con contrato limpio (conservando sms-enviado)
+  // y liberamos `assignedTo: null` para que no quede atrapado bajo Monitor SMS tras fusión.
   if (existente?.id) {
-    const body = { tags: contrato.tags };
+    const body = { tags: contrato.tags, assignedTo: null };
     if (customFields.length) body.customFields = customFields;
 
     try {
@@ -306,7 +307,7 @@ async function vincularEnSede(locationId, headers, phone, datos, sedeName) {
             canal: dupEsMsgrForm ? 'canal-messenger-form' : 'canal-forms',
             producto: datos.tratamiento ? etiquetaProducto(datos.tratamiento) : null
           });
-          const putBody = { tags: dupContrato.tags };
+          const putBody = { tags: dupContrato.tags, assignedTo: null };
           if (customFields.length) putBody.customFields = customFields;
           await ghlFetch(`https://services.leadconnectorhq.com/contacts/${dupContactId}`, {
             method: 'PUT', headers, body: JSON.stringify(putBody)

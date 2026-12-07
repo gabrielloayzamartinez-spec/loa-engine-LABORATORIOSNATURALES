@@ -396,6 +396,46 @@ function convTieneContratoLimpio(cv) {
     && tags.filter(t => t.startsWith('producto-')).length === 1;
 }
 
+// [AUTO-SANACIÓN DE FUSIONES SILENCIOSAS DE GHL]
+// Si GHL fusiona un contacto SIN que llegue un nuevo mensaje (ej. por teléfono/SMS),
+// `lastMessageDate` no avanza, pero `conversations/search` ya trae `cv.tags` y `cv.assignedTo`.
+// Detectamos >1 etiqueta en cualquier familia del contrato o `assignedTo` heredado en Meta
+// y forzamos re-ruteo con cooldown de 15 min (0 llamadas extra, 0 bucles).
+const ANOMALIA_COOLDOWN_MS = 15 * 60 * 1000;
+const anomaliaSanadaEn = new Map();
+
+function esTipoConvMeta(cv) {
+  const tipo = String(cv?.lastMessageType || cv?.type || '').toLowerCase();
+  return /facebook|fb_messenger|messenger|instagram|ig_/.test(tipo);
+}
+
+function convTieneAnomaliaContrato(cv) {
+  if (!cv) return false;
+  const tags = Array.isArray(cv.tags) ? cv.tags.map(t => String(t).trim().toLowerCase()) : [];
+  if (
+    tags.filter(t => t.startsWith('prov-')).length > 1
+    || tags.filter(t => t.startsWith('pagina-')).length > 1
+    || tags.filter(t => t.startsWith('canal-')).length > 1
+    || tags.filter(t => t.startsWith('producto-')).length > 1
+  ) {
+    return true;
+  }
+  if (cv.assignedTo && esTipoConvMeta(cv)) return true;
+  return false;
+}
+
+function puedeSanarAnomalia(contactId) {
+  if (!contactId) return false;
+  const prev = anomaliaSanadaEn.get(contactId) || 0;
+  return (Date.now() - prev) >= ANOMALIA_COOLDOWN_MS;
+}
+
+function marcarAnomaliaSanada(contactId) {
+  if (!contactId) return;
+  if (anomaliaSanadaEn.size > 5000) anomaliaSanadaEn.clear();
+  anomaliaSanadaEn.set(contactId, Date.now());
+}
+
 // [PULSO INSTANTÁNEO DESDE META — BAJA LATENCIA 3-6s]
 // Cuando Meta notifica un mensaje nuevo (t=0.3s), disparamos un pulso acotado SOLO
 // para esa sede tras 2.5s (tiempo de indexación de GHL), con debounce por sede.
@@ -425,7 +465,9 @@ async function ejecutarPulsoRapidoSede(sedeId) {
       const msgMs = Number(cv.lastMessageDate || 0) || new Date(cv.lastMessageDate || 0).getTime() || 0;
       if (!msgMs || !esDeHoyLima(msgMs)) continue;
       const procesadoEn = processedContactTimestamps.get(cv.contactId) || 0;
-      if (msgMs <= procesadoEn) continue;
+      const esAnomalia = convTieneAnomaliaContrato(cv) && puedeSanarAnomalia(cv.contactId);
+      if (msgMs <= procesadoEn && !esAnomalia) continue;
+      if (esAnomalia) marcarAnomaliaSanada(cv.contactId);
       // Si ya fue ruteado, su contrato de 4 etiquetas + assignedTo=null está sano y el último mensaje es saliente, no re-rutear.
       if (procesadoEn > 0 && String(cv.lastMessageDirection || '').toLowerCase() === 'outbound' && convTieneContratoLimpio(cv)) {
         processedContactTimestamps.set(cv.contactId, Math.max(procesadoEn, msgMs));
@@ -636,6 +678,7 @@ async function runExpressAssignment() {
       const ultimoTipoMsgPorContacto = new Map();
       const ultimaDirMsgPorContacto = new Map();
       const contratoLimpioPorContacto = new Map();
+      const anomaliaPorContacto = new Map();
       try {
         const convUrl = `https://services.leadconnectorhq.com/conversations/search?locationId=${loc.id}&limit=60&sort=desc&sortBy=last_message_date`;
         const convRes = await fetchWithRetry(convUrl, { headers: { ...loc.headers, 'Version': '2021-04-15' } });
@@ -651,6 +694,7 @@ async function runExpressAssignment() {
               const dir = String(cv.lastMessageDirection || '').toLowerCase();
               if (dir) ultimaDirMsgPorContacto.set(cv.contactId, dir);
               contratoLimpioPorContacto.set(cv.contactId, convTieneContratoLimpio(cv));
+              anomaliaPorContacto.set(cv.contactId, convTieneAnomaliaContrato(cv));
             }
             const existing = contacts.find(c => c.id === cv.contactId);
             if (!existing) {
@@ -709,9 +753,11 @@ async function runExpressAssignment() {
           const fechaMensaje = ultimoMensajePorContacto.get(contact.id) || 0;
           const fechaRespaldo = new Date(contact.dateUpdated || contact.dateAdded).getTime();
 
+          const esAnomaliaContrato = anomaliaPorContacto.get(contact.id) === true && puedeSanarAnomalia(contact.id);
           if (fechaMensaje > 0) {
-            // Camino principal: manda el mensaje del lead.
-            if (fechaMensaje <= procesadoEn) return;
+            // Camino principal: manda el mensaje del lead (o una anomalía de fusión GHL).
+            if (fechaMensaje <= procesadoEn && !esAnomaliaContrato) return;
+            if (fechaMensaje <= procesadoEn && esAnomaliaContrato) marcarAnomaliaSanada(contact.id);
           } else {
             // Sin conversación: respaldo con margen amplio (20 min) para no confundir
             // las escrituras de otros procesos con actividad del lead.
@@ -2732,7 +2778,9 @@ async function reprocesarConversacionesDesde(desdeMs) {
           // Se guarda CUANDO lo procesamos y se exige un MENSAJE POSTERIOR: asi el
           // ciclo de 10 min no repite trabajo ni satura vTiger.
           const procesadoEn = procesadosDelDia.get(cv.contactId) || 0;
-          if (t <= procesadoEn) continue;
+          const esAnomaliaDia = convTieneAnomaliaContrato(cv) && puedeSanarAnomalia(cv.contactId);
+          if (t <= procesadoEn && !esAnomaliaDia) continue;
+          if (t <= procesadoEn && esAnomaliaDia) marcarAnomaliaSanada(cv.contactId);
           if (procesadoEn > 0 && String(cv.lastMessageDirection || '').toLowerCase() === 'outbound' && convTieneContratoLimpio(cv)) {
             procesadosDelDia.set(cv.contactId, Math.max(procesadoEn, t));
             continue;
