@@ -23,6 +23,7 @@ import { runBackgroundCuratorCycle, getCuratorMetrics } from './services/backgro
 import { runForwardCure, runBackwardCure, getBiCuratorMetrics } from './services/curador_bidireccional_service.js';
 import { envInt } from './config/secrets.js';
 import { sanitizeContactPayload, sanitizeObject, sanitizeString, sanitizePhone, sanitizeEmail, sanitizeId, detectInjectionPatterns } from './utils/sanitize.js';
+import { normalizeToE164 } from './utils/geo_phone_sanitizer.js';
 import { recordAuditEvent, getAuditMetrics, readAuditEvents } from './services/audit_logger.js';
 import { getVtigerConfigStatus, getVtigerGateMetrics, getVtigerCircuit, VTIGER_SEDES_VALIDAS } from './services/vtigerClient.js';
 import { readSecret } from './config/secrets.js';
@@ -1498,7 +1499,7 @@ app.post('/webhook/ghl-contact', async (req, res) => {
       // safe fallback
     }
     let contactData = contactPayload.contact || contactPayload;
-    let effectiveLocId = contactData.locationId || contactPayload.locationId || SEDES_GATEWAY.PALACIOS.ghl.locationId;
+    let effectiveLocId = contactData.locationId || contactPayload.locationId || '';
 
     // [HERMETISMO ESTRICTO]: Enrutamiento forzoso a la subcuenta correcta según la sede del contacto
     const detectedSede = (
@@ -1512,14 +1513,32 @@ app.post('/webhook/ghl-contact', async (req, res) => {
     if (detectedSede && SEDES_GATEWAY[detectedSede]?.ghl?.locationId) {
       effectiveLocId = SEDES_GATEWAY[detectedSede].ghl.locationId;
     }
+
+    const validLocIds = new Set(Object.values(SEDES_GATEWAY).map(s => s?.ghl?.locationId).filter(Boolean));
+    if (!effectiveLocId || !validLocIds.has(effectiveLocId)) {
+      recordAuditEvent({
+        type: 'WEBHOOK_DROPPED_NO_SEDE',
+        severity: 'warn',
+        endpoint: '/webhook/ghl-contact',
+        locationId: effectiveLocId || null,
+        detectedSede: detectedSede || null
+      });
+      return res.status(200).send({ ok: false, skipped: true, reason: 'locationId/sede no válida (Sede-Lock)' });
+    }
+
     if (!contactData.id) {
-      
-      // FIX AGENTE 1: Si vTiger envía un lead sin teléfono ni correo, GHL lo rechazará (HTTP 400).
-      // Le asignaremos un correo ficticio para que el lead se cree y la información sea visible.
-      let safeEmail = contactData.email;
-      if (!contactData.email && !contactData.phone) {
-         const cleanName = (contactData.name || contactData.firstName || 'lead').toLowerCase().replace(/[^a-z0-9]/g, '');
-         safeEmail = `${cleanName}-${Date.now()}@vtigermigrated.com`;
+      // [REGLA DE GOBERNANZA #2 — LLAVE ÚNICA = TELÉFONO, CERO CORREOS FICTICIOS]
+      // Prohibido inventar correos `@vtigermigrated.com`. Si un alta externa llega sin ID
+      // de contacto GHL y sin teléfono válido E.164, se descarta limpiamente sin ensuciar GHL.
+      const normalizedPhone = normalizeToE164(contactData.phone);
+      if (!normalizedPhone) {
+        recordAuditEvent({
+          type: 'WEBHOOK_DROPPED_NO_PHONE',
+          severity: 'info',
+          endpoint: '/webhook/ghl-contact',
+          locationId: effectiveLocId
+        });
+        return res.status(200).send({ ok: false, skipped: true, reason: 'sin teléfono válido (prohibido generar correos ficticios)' });
       }
 
       const upsertBody = {
@@ -1527,8 +1546,8 @@ app.post('/webhook/ghl-contact', async (req, res) => {
         firstName: contactData.firstName,
         lastName: contactData.lastName,
         name: contactData.name,
-        email: safeEmail,
-        phone: contactData.phone,
+        ...(contactData.email ? { email: contactData.email } : {}),
+        phone: normalizedPhone,
         city: contactData.city,
         state: contactData.state,
         timezone: contactData.timezone,
@@ -1549,13 +1568,21 @@ app.post('/webhook/ghl-contact', async (req, res) => {
         contactData.id = upsertJson.contact.id;
       } else {
         const errText = await upsertRes.text();
-        console.error("[Webhook] Error upserting vTiger contact:", errText);
+        console.error("[Webhook] Error upserting contact:", errText);
         return res.status(400).send({ error: 'Failed to create contact in GHL', details: errText });
       }
     }
 
     if (!contactData || !contactData.id) {
       return res.status(400).send({ error: 'Missing contact data or ID' });
+    }
+
+    // Si el webhook fue disparado por nuestra propia sincronización de vTiger CRM (contacto
+    // telefónico sin evidencia de Meta en el payload), no encolar reintentos de chat-router.
+    const esOrigenVtiger = /vtiger/i.test(String(contactData.source || ''));
+    if (esOrigenVtiger) {
+      stats.webhooksReceived++;
+      return res.status(200).send({ success: true, skippedChatRouter: true, reason: 'origen vTiger CRM (no requiere ruteo de chat)' });
     }
 
     // AGENTE 1: FAST SYNC INMEDIATO (Push-based, fluido y sin delay)

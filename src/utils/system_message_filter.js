@@ -86,7 +86,14 @@ export function detectSystemMessage(body = '') {
 
   // Regla heurística: un mensaje que es casi sólo dígitos/guiños y muy corto
   // (ej. "825-319", "123456") no es una consulta comercial.
+  // [EXCEPCIÓN CRÍTICA — TELÉFONO NANP REAL] En Messenger/Instagram el lead suele
+  // responder al bot enviando únicamente su teléfono de EE.UU. de 10 u 11 dígitos
+  // (ej. "9706188038", "(305) 718-9922", "+1 786-412-9988"). Un teléfono NANP válido
+  // sin palabras de OTP JAMÁS es un código de verificación: es un lead caliente.
   const digitsOnly = norm.replace(/[^0-9]/g, '');
+  if ((digitsOnly.length === 10 || (digitsOnly.length === 11 && digitsOnly.startsWith('1'))) && normalizeToE164(raw)) {
+    return { isSystem: false, matched: null };
+  }
   const alnumCount = norm.replace(/[^a-z0-9]/g, '').length;
   if (digitsOnly.length >= 4 && alnumCount > 0 && digitsOnly.length / alnumCount >= 0.7 && norm.length <= 24) {
     return { isSystem: true, matched: 'cuerpo predominantemente numérico (posible OTP/código)' };

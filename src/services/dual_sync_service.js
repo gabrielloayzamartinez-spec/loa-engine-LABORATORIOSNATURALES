@@ -163,6 +163,14 @@ export const CAMPOS_REQUERIDOS = {
   sedeTiendaCompra: ['sede tienda compra', 'v tiger sede tienda compra']
 };
 
+/**
+ * Campos opcionales que solo existen en algunas subcuentas (ej. `fechaCompra` legado
+ * en Benavides o `totalHistorico` de la antigua Central). Se resuelven si existen,
+ * pero su ausencia NO invalida la caché permanente de las 47 claves estándar.
+ */
+const CAMPOS_OPCIONALES_POR_SUBCUENTA = new Set(['fechaCompra', 'totalHistorico', 'oficinaOrigen']);
+const CAMPOS_OBLIGATORIOS = Object.keys(CAMPOS_REQUERIDOS).filter(k => !CAMPOS_OPCIONALES_POR_SUBCUENTA.has(k));
+
 // ------------------------------------------------------------------------------
 // 2. DESCUBRIMIENTO Y CACHÉ DE CUSTOM FIELDS POR LOCATION
 // ------------------------------------------------------------------------------
@@ -304,9 +312,8 @@ function elegirCampo(campos, alias) {
 export async function resolveCustomFieldIds(locationId, headers) {
   const cacheado = fieldCache.get(locationId);
   if (cacheado) {
-    const totalRequeridos = Object.keys(CAMPOS_REQUERIDOS).length;
-    const completo = Object.keys(cacheado).length >= totalRequeridos;
-    // Solo el mapa completo es definitivo. El parcial/vacio caduca y se reintenta.
+    const completo = CAMPOS_OBLIGATORIOS.every(k => Boolean(cacheado[k]));
+    // Solo el mapa con todos los campos obligatorios es definitivo. El parcial/vacio caduca y se reintenta.
     if (completo || (Date.now() - (cacheado.__cacheadoEn || 0)) < FIELDS_RETRY_MS) {
       return cacheado;
     }
@@ -357,22 +364,23 @@ export async function resolveCustomFieldIds(locationId, headers) {
   }
 
   // [CACHE A PRUEBA DE FALLOS] Se marca la marca de tiempo y se audita la
-  // cobertura. Un mapa incompleto caduca y se reintenta; uno completo es definitivo.
-  const totalRequeridos = Object.keys(CAMPOS_REQUERIDOS).length;
+  // cobertura de campos obligatorios. Un mapa incompleto caduca y se reintenta; uno completo es definitivo.
   const resueltos = Object.keys(mapa).length;
+  const faltantesObligatorios = CAMPOS_OBLIGATORIOS.filter(k => !mapa[k]);
   mapa.__cacheadoEn = Date.now();
   fieldCache.set(locationId, mapa);
 
-  if (resueltos < totalRequeridos) {
+  if (faltantesObligatorios.length > 0) {
     recordAuditEvent({
       type: 'GHL_FIELDS_INCOMPLETE',
       severity: resueltos === 0 ? 'critical' : 'warn',
       locationId,
       resueltos,
-      requeridos: totalRequeridos,
+      requeridos: CAMPOS_OBLIGATORIOS.length,
+      faltantes: faltantesObligatorios.slice(0, 10),
       reason: resueltos === 0
         ? 'no se resolvio NINGUN campo: el contacto se sincronizara sin datos personalizados. Se reintentara.'
-        : `cobertura parcial (${resueltos}/${totalRequeridos}): los campos faltantes se omitiran. Se reintentara.`
+        : `cobertura parcial (${CAMPOS_OBLIGATORIOS.length - faltantesObligatorios.length}/${CAMPOS_OBLIGATORIOS.length} obligatorios): faltan ${faltantesObligatorios.join(', ')}. Se reintentara.`
     });
   }
 

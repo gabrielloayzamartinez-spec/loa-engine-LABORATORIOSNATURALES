@@ -623,6 +623,8 @@ export async function routeChatByContact(contactId, isLive = false, isDryRun = f
           matched: sys.matched,
           bodyPreview: String(ultimoEntrante.body).slice(0, 60)
         });
+        // Salida definitiva para esa actividad: evita re-seleccionar el mismo OTP en bucle
+        ruteoConcluido = true;
         return 'SKIPPED_SYSTEM_MESSAGE';
       }
     }
@@ -745,6 +747,15 @@ export async function routeChatByContact(contactId, isLive = false, isDryRun = f
         // Si ya pertenece a SMS/WSP y no tiene mensajes nuevos de Meta, omitir sin reintentos.
         if (contactTagsRaw.includes('sms-enviado') || contactTagsRaw.some(t => t === 'canal-sms' || t === 'canal-whatsapp')) {
           console.log(`[Agente 3] [CANAL-NO-META] ${contactId} sin mensajes Meta nuevos y marcado con SMS/WSP. Ruteo omitido.`);
+          ruteoConcluido = true;
+          return 'UNCHANGED';
+        }
+        // Si el contacto acaba de ser creado/sincronizado desde vTiger CRM (venta/teléfono)
+        // y no tiene conversación de Meta, NO programar 4 min de reintentos buscando un chat inexistente.
+        const esCreadoDesdeVtiger = /vtiger/i.test(String(contact.source || ''))
+          || (Array.isArray(contact.customFields) && contact.customFields.some(f => /^12x\d+$/.test(String(f?.value ?? f?.field_value ?? '').trim())));
+        if (esCreadoDesdeVtiger) {
+          console.log(`[Agente 3] [ORIGEN-VTIGER-SIN-CHAT] ${contactId} proveniente de vTiger sin conversación Meta. Ruteo omitido sin reintentos.`);
           ruteoConcluido = true;
           return 'UNCHANGED';
         }

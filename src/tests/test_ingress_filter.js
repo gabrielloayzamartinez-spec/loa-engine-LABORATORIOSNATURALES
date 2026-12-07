@@ -68,6 +68,9 @@ const LEADS_REALES = [
   'Quiero informacion de diabetes',
   'Me duele la rodilla, tienen algo?',
   'estoy interesada en el colageno',
+  '9706188038',
+  '(305) 718-9922',
+  '+1 786-412-9988',
   '',
   'Hola'
 ];
