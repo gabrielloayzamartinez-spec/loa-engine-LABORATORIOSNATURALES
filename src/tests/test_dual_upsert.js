@@ -176,13 +176,22 @@ assert(payloads.operativa.locationId === SEDES_GATEWAY.PALACIOS.ghl.locationId, 
 assert(!payloads.operativa.customFields.some(f => f.id === 'C_OFICINA'), 'La carga operativa NO mezcla los IDs de la Central (son por location)');
 
 assert(!payloads.tagsNuevas.some(t => ['convertido','compro','cliente-vtiger','prospecto-vtiger'].includes(t)), 'Las etiquetas de estado NO se escriben (van en el CF)');
-// [CONTRATO 27/11] El equipo de redes trabaja SOLO con prov-* y pagina-*.
-// El producto, el canal y la sede YA NO se escriben como etiquetas: viven en sus
-// custom fields. Etiquetarlos era el ruido que ensuciaba las vistas de chat.
-assert(!payloads.tagsNuevas.some(t => String(t).startsWith('producto-')), 'El producto NO se escribe como etiqueta (va en el CF)');
-assert(!payloads.tagsNuevas.some(t => String(t).startsWith('canal-')), 'El canal NO se escribe como etiqueta');
+// [CONTRATO 4 FAMILIAS] Leads creados desde vTiger reciben prov-*, canal-*, producto-* (y pagina-* unívoca)
+// para ser visibles en las vistas de GHL sin pisar nunca etiquetas ya puestas por Nivel 1.
+assert(payloads.tagsNuevas.includes('producto-diabetes'), 'Producto canónico emitido para vistas');
 assert(!payloads.tagsNuevas.some(t => String(t).startsWith('sede-')), 'La sede NO se escribe como etiqueta');
 assert(!payloads.tagsNuevas.some(t => String(t).startsWith('cola-')), 'Las colas ya no existen');
+const payloadC2RForm = buildUpsertPayloads({
+  firstname: 'LUIS', lastname: 'VAZQUEZ', homephone: '3474097424',
+  cf_3451: 'PALACIOS', cf_2572: 'CLICK2RING', cf_3507: 'FORM', cf_2610: 'Testosterona'
+}, { incluirHistorial: false, fieldIdsSede: {} });
+assert(
+  payloadC2RForm.tagsNuevas.includes('prov-click2ring')
+    && payloadC2RForm.tagsNuevas.includes('pagina-bionatural-ultra')
+    && payloadC2RForm.tagsNuevas.includes('canal-forms')
+    && payloadC2RForm.tagsNuevas.includes('producto-potencia'),
+  `Click2Ring FORM desde vTiger emite las 4 etiquetas del contrato (${payloadC2RForm.tagsNuevas.join(', ')})`
+);
 
 // Geografía corregida en ambas cargas
 assert(payloads.operativa.city === 'Miami' && payloads.operativa.state === 'FL', `Ciudad y estado separados correctamente (city=${payloads.operativa.city}, state=${payloads.operativa.state})`);

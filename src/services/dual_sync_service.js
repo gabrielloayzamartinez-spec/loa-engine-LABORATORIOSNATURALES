@@ -37,7 +37,8 @@ import { SEDES_GATEWAY, resolveSedeContext } from '../config/index.js';
 import { ghlFetch } from '../utils/ghl_http_client.js';
 import { normalizeToE164, buildSanitizedGeoFields, splitCityAndState, isUsStateCode, isUsStateName, normalizeUsState } from '../utils/geo_phone_sanitizer.js';
 import { normalizeTreatment } from '../domain/clinical_vocabulary.js';
-import { aplicarContratoEtiquetas, etiquetaProveedor, etiquetaPagina, TAGS_ESTADO } from '../domain/ghl_tags.js';
+import { aplicarContratoEtiquetas, etiquetaProveedor, etiquetaPagina, etiquetaCanal, etiquetaProducto, TAGS_ESTADO } from '../domain/ghl_tags.js';
+import { PAGE_MATRIX } from '../config/page_matrix.js';
 import { clasificarCliente } from '../domain/segmentacion.js';
 import { recordAuditEvent } from './audit_logger.js';
 import { detectarSedeEnTexto } from './contact_collision_service.js';
@@ -692,17 +693,29 @@ export function splitCamposMonotonos(campos = [], existentes = {}) {
  */
 export function mergeTagsPreservingStatus(actuales = [], nuevas = [], { tratamiento = '' } = {}) {
   // [BLINDAJE NIVEL 1 vs NIVEL 2/3] Si el contacto en GHL YA porta una etiqueta
-  // `prov-*` viva puesta por Nivel 1 (Meta), Nivel 2/3 NO agrega el proveedor
-  // histórico de vTiger (`cf_2572`), evitando duplicar o pisar el proveedor del chat.
+  // de alguna familia del contrato (`prov-*`, `pagina-*`, `canal-*`, `producto-*` real)
+  // puesta por Nivel 1 (Meta), Nivel 2/3 NUNCA la pisa ni la duplica.
+  // Solo rellena las familias AUSENTES (ej. leads de formulario creados primero por vTiger)
+  // o promueve `producto-desconocido` -> `producto-<padecimiento>`.
   const arrActuales = Array.isArray(actuales) ? actuales : [];
-  const yaTieneProv = arrActuales.some(t => /^prov-[a-z0-9-]+$/i.test(String(t).trim()));
-  const nuevasFiltradas = yaTieneProv
-    ? (Array.isArray(nuevas) ? nuevas : []).filter(t => !/^prov-/i.test(String(t).trim()))
-    : nuevas;
-  // [PROMOCIÓN REACTIVA DE TRIAGE] Si el chat estaba en `producto-desconocido` y en
-  // vTiger ya tiene un padecimiento real (`cf_2610`), Nivel 3 lo promueve a `producto-<padecimiento>`.
-  const enTriageDesconocido = arrActuales.some(t => String(t).trim().toLowerCase() === 'producto-desconocido');
-  const prodPromovido = (enTriageDesconocido && tratamiento && String(tratamiento).toLowerCase() !== 'desconocido')
+  const normAct = arrActuales.map(t => String(t).trim().toLowerCase());
+  const yaTieneProv = normAct.some(t => /^prov-[a-z0-9-]+$/.test(t));
+  const yaTienePag = normAct.some(t => /^pagina-[a-z0-9-]+$/.test(t));
+  const yaTieneCanal = normAct.some(t => /^canal-[a-z0-9-]+$/.test(t));
+  const yaTieneProdReal = normAct.some(t => /^producto-[a-z0-9-]+$/.test(t) && t !== 'producto-desconocido');
+
+  const arrNuevas = Array.isArray(nuevas) ? nuevas : [];
+  const nuevasFiltradas = arrNuevas.filter(raw => {
+    const t = String(raw || '').trim().toLowerCase();
+    if (!t) return false;
+    if (yaTieneProv && t.startsWith('prov-')) return false;
+    if (yaTienePag && t.startsWith('pagina-')) return false;
+    if (yaTieneCanal && t.startsWith('canal-')) return false;
+    if (yaTieneProdReal && t.startsWith('producto-')) return false;
+    return true;
+  });
+
+  const prodPromovido = (!yaTieneProdReal && tratamiento && String(tratamiento).toLowerCase() !== 'desconocido')
     ? tratamiento
     : null;
   const { tags, removidas } = aplicarContratoEtiquetas({
@@ -712,6 +725,26 @@ export function mergeTagsPreservingStatus(actuales = [], nuevas = [], { tratamie
   });
   const preservadas = TAGS_ESTATUS_PROTEGIDAS.filter(t => tags.includes(t));
   return { tags, preservadas, removidas };
+}
+
+/**
+ * Resuelve `pagina-*` desde PAGE_MATRIX SOLO cuando (sedeId, proveedor[, canal])
+ * identifica de forma unívoca una única fanpage (nunca adivina si hay ambigüedad).
+ */
+function resolverPaginaUnicaPorSedeProveedor(sedeId, proveedorRaw, canalVtigerRaw) {
+  const s = String(sedeId || '').trim().toUpperCase();
+  const provTag = etiquetaProveedor(proveedorRaw);
+  if (!s || !provTag) return null;
+  const entries = Object.values(PAGE_MATRIX).filter(
+    e => e.sede === s && etiquetaProveedor(e.proveedor) === provTag
+  );
+  if (entries.length === 1) return etiquetaPagina(entries[0].pageName);
+  const canalUpper = String(canalVtigerRaw || '').trim().toUpperCase();
+  if (entries.length > 1 && canalUpper) {
+    const porCanal = entries.filter(e => String(e.canal || '').toUpperCase() === canalUpper);
+    if (porCanal.length === 1) return etiquetaPagina(porCanal[0].pageName);
+  }
+  return null;
 }
 
 // ------------------------------------------------------------------------------
@@ -1164,13 +1197,22 @@ export function buildUpsertPayloads(vContact = {}, opts = {}) {
   // `pagina-*`. Ya NO se escriben `sede-*`, `canal-*` ni `producto-*`: el canal, la
   // sede y el tratamiento viven en sus custom fields. Cada etiqueta de más era
   // ruido que ensuciaba las vistas de chat.
+  // [CONTRATO ÚNICO 4 FAMILIAS] Cuando un lead de formulario/WhatsApp entra primero por
+  // vTiger (Nivel 3) antes que por Meta Leadgen, emitimos sus etiquetas del contrato
+  // (`prov-*`, `canal-*`, `producto-*` y `pagina-*` si es unívoca) para que sea visible
+  // de inmediato en las vistas de GHL. `mergeTagsPreservingStatus` garantiza que NUNCA
+  // se pise una etiqueta ya asignada por Nivel 1 (Meta).
   const tagsNuevas = [];
-  // [DEPURACIÓN 27/11] Las etiquetas de estado (compro/cliente/prospecto/convertido)
-  // YA NO SE ESCRIBEN: el estado comercial vive en el custom field "Estado de Compra"
-  // y las listas de SMS filtran por ese campo. La única etiqueta que escribe el N2
-  // es la de proveedor (y la página la escribe el N1).
   const provTag = etiquetaProveedor(vContact.cf_2572);
   if (provTag) tagsNuevas.push(provTag);
+  const pagTag = resolverPaginaUnicaPorSedeProveedor(sedeId, vContact.cf_2572, vContact.cf_3507);
+  if (pagTag) tagsNuevas.push(pagTag);
+  const canalTag = etiquetaCanal(vContact.cf_3507);
+  if (canalTag) tagsNuevas.push(canalTag);
+  const prodTag = (tratamiento && String(tratamiento).toLowerCase() !== 'desconocido')
+    ? etiquetaProducto(tratamiento)
+    : null;
+  if (prodTag) tagsNuevas.push(prodTag);
 
   return {
     phone,
