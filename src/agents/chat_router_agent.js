@@ -18,8 +18,49 @@ import { buildSanitizedCommercialFields, evaluateCommercialTruth } from '../doma
 import { etiquetaCanal, etiquetaProveedor, etiquetaSede, etiquetaPagina, etiquetaProducto, aplicarContratoEtiquetas, canalVtigerDesdeTag, TAGS_ESTADO } from '../domain/ghl_tags.js';
 import { syncUnifiedPipelineOpportunity } from '../services/ghl_opportunity_service.js';
 import { getMetaAdDetails, getMetaFormDetails, findMetaLeadByPhoneForPage } from '../services/meta_api_service.js';
+import { buildSmsDndGuard } from '../utils/geo_phone_sanitizer.js';
 
 const { apiKey, locationId } = GHL_CONFIG;
+
+// [BLINDAJE ANTI-MERGE GHL — AD ID]
+// Cuando un lead escribe desde un anuncio y minutos después da su teléfono, GHL fusiona
+// el contacto nuevo con una ficha vieja y borra `attributionSource` (dejando `ID de Anuncio`
+// vacío). Guardamos 24h el último `ad_id` válido por `conversationId` y `psid` para
+// recuperarlo al instante en el re-ruteo posterior a la fusión.
+const MERGE_SAFE_AD_TTL_MS = 24 * 60 * 60 * 1000;
+const mergeSafeAdIdCache = new Map();
+
+function rememberMergeSafeAdId({ convIds = [], psid = null, adId = null } = {}) {
+  if (!adId || !isValidMetaAdId(adId)) return;
+  const cleanAd = String(adId).trim();
+  const now = Date.now();
+  if (mergeSafeAdIdCache.size > 5000) {
+    for (const [k, v] of mergeSafeAdIdCache.entries()) {
+      if ((now - v.ts) > MERGE_SAFE_AD_TTL_MS) mergeSafeAdIdCache.delete(k);
+    }
+    if (mergeSafeAdIdCache.size > 5000) mergeSafeAdIdCache.clear();
+  }
+  const entry = { adId: cleanAd, ts: now };
+  for (const cid of convIds) {
+    if (cid) mergeSafeAdIdCache.set(`conv:${cid}`, entry);
+  }
+  if (psid) mergeSafeAdIdCache.set(`psid:${psid}`, entry);
+}
+
+function recallMergeSafeAdId({ convIds = [], psid = null } = {}) {
+  const now = Date.now();
+  const keys = [
+    ...convIds.filter(Boolean).map(cid => `conv:${cid}`),
+    ...(psid ? [`psid:${psid}`] : [])
+  ];
+  for (const k of keys) {
+    const entry = mergeSafeAdIdCache.get(k);
+    if (!entry) continue;
+    if ((now - entry.ts) <= MERGE_SAFE_AD_TTL_MS) return entry.adId;
+    mergeSafeAdIdCache.delete(k);
+  }
+  return null;
+}
 
 /**
  * Save Process: Inyecta una Nota Histórica en el perfil de GHL ante un nuevo toque o cambio de pauta
@@ -1051,18 +1092,25 @@ export async function routeChatByContact(contactId, isLive = false, isDryRun = f
     // [EL RESPALDO CLAVE — SEGUNDO 0-1 DE AGENT 4]
     // Si GHL no trajo el referral en el mensaje, consultamos inmediatamente el almacén
     // de respaldo capturado de Meta en Segundo 0 por PSID (incluido pSid de GHL) o Fanpage.
+    const psidParaCache = extraerPsidDeMensajes(allMessages) || extraerPsidDeContacto(contact);
+    const convIdsParaCache = [...new Set(allMessages.map(m => m?.conversationId).filter(Boolean))];
     if (!latestAdId) {
-      const psidMsg = extraerPsidDeMensajes(allMessages) || extraerPsidDeContacto(contact);
       const resAd = resolverAdId({
         mensajes: allMessages,
         contacto: contact,
         adIdActual: currentAdId,
-        psid: psidMsg,
+        psid: psidParaCache,
         pageId: targetPageId
       });
       if (resAd.adId) {
         latestAdId = resAd.adId;
         console.log(`[Agente 3] [RESPALDO-META] Ad ID resuelto desde ${resAd.fuente} (${resAd.evidencia}): ${latestAdId}`);
+      } else {
+        const cachedAdId = recallMergeSafeAdId({ convIds: convIdsParaCache, psid: psidParaCache });
+        if (cachedAdId) {
+          latestAdId = cachedAdId;
+          console.log(`[Agente 3] [MERGE-SHIELD] Ad ID recuperado tras fusión GHL: ${latestAdId}`);
+        }
       }
     }
 
@@ -2125,8 +2173,18 @@ export async function routeChatByContact(contactId, isLive = false, isDryRun = f
     // decía "no hay cambios" y la basura se quedaba pegada para siempre.
     const tieneEtiquetasBasura = contrato.removidas.length > 0;
 
+    // [BLINDAJE SMS DELIVERABILITY] Si el teléfono del contacto es extranjero (no +1),
+    // Toll-Free (30006) o mal formado (21211/30005), activar DND únicamente para SMS
+    // sin afectar Messenger/WhatsApp/Llamadas ni perder el contacto en el CRM.
+    const phoneForSmsGuard = updatePayload.phone || effectivePhone || contact.phone || '';
+    const smsDndGuard = buildSmsDndGuard(phoneForSmsGuard);
+    const needsSmsDndGuard = Boolean(smsDndGuard && contact?.dndSettings?.SMS?.status !== 'active');
+    if (needsSmsDndGuard) {
+      updatePayload.dndSettings = smsDndGuard;
+    }
+
     const hasChanges = !isSameAdvisor || !isSameSource || tagsChanged || hasCFChanges
-      || hasPhoneUpdate || hasGeoUpdate || isDoubleAdEntry || tieneEtiquetasBasura;
+      || hasPhoneUpdate || hasGeoUpdate || isDoubleAdEntry || tieneEtiquetasBasura || needsSmsDndGuard;
 
     if (!hasChanges) {
       console.log(`[Agente 3] [SYNC] Contacto ${contactId} ya está 100% sincronizado. Omitiendo PUT para evitar parpadeos en pantalla.`);
@@ -2134,6 +2192,9 @@ export async function routeChatByContact(contactId, isLive = false, isDryRun = f
       // para que NINGÚN otro proceso vuelva a hacer el mismo trabajo.
       ruteoConcluido = true;
       marcarAtendido(contactId, actividadMs);
+      if (targetAdId && isValidMetaAdId(targetAdId)) {
+        rememberMergeSafeAdId({ convIds: convIdsParaCache, psid: psidParaCache, adId: targetAdId });
+      }
       return 'UNCHANGED';
     }
 
@@ -2193,6 +2254,9 @@ export async function routeChatByContact(contactId, isLive = false, isDryRun = f
       // radar, el guardián y el trabajo del día repitan la misma atención.
       ruteoConcluido = true;
       marcarAtendido(contactId, actividadMs);
+      if (targetAdId && isValidMetaAdId(targetAdId)) {
+        rememberMergeSafeAdId({ convIds: convIdsParaCache, psid: psidParaCache, adId: targetAdId });
+      }
 
  // H. SAVE PROCESS: INYECTAR NOTA HISTÓRICA ANTE NUEVO AD, CAMBIO DE TRATAMIENTO O REINGRESO DE PAUTA (>20H)
       const adChanged = Boolean(
