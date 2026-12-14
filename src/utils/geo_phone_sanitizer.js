@@ -211,6 +211,111 @@ export function hasValidPhone(rawPhone = '') {
   return normalizeToE164(rawPhone).length >= 12;
 }
 
+/** Códigos de área Toll-Free NANP (no soportan SMS -> Twilio 30006). */
+export const TOLL_FREE_AREA_CODES = new Set(['800', '888', '877', '866', '855', '844', '833']);
+
+/**
+ * Clasifica si un teléfono es elegible para recibir SMS en EE.UU./Canadá (LC Phone / Twilio)
+ * sin incurrir en errores evitables 21408 (extranjero), 21211 (formato), 30005 (área inválida)
+ * o 30006 (Toll-Free).
+ *
+ * NO modifica la llave única de fusión (`normalizeToE164`): permite conservar el contacto en CRM
+ * y Messenger/WhatsApp, pero silenciando únicamente el canal SMS vía `dndSettings.SMS`.
+ *
+ * @param {string} rawPhone
+ * @returns {{ smsEligible: boolean, category: string, reason: string, normalized: string }}
+ */
+export function classifySmsEligibility(rawPhone = '') {
+  const raw = String(rawPhone || '').trim();
+  if (!raw) {
+    return { smsEligible: false, category: 'SIN_TELEFONO', reason: 'Sin número de teléfono', normalized: '' };
+  }
+
+  const digits = raw.replace(/\D/g, '');
+  if (!digits || digits.length < 10 || digits.length > 15) {
+    return {
+      smsEligible: false,
+      category: 'FORMATO_INVALIDO_21211',
+      reason: `Longitud inválida (${digits.length} dígitos) — Twilio 21211`,
+      normalized: ''
+    };
+  }
+
+  // Teléfono explícitamente internacional fuera de +1 (ej. +52, +51, +57, +504, +49...)
+  if (raw.startsWith('+') && !raw.startsWith('+1')) {
+    return {
+      smsEligible: false,
+      category: 'NO_US_GEO_21408',
+      reason: 'Prefijo internacional fuera de +1 — Twilio 21408',
+      normalized: `+${digits}`
+    };
+  }
+
+  // Prefijo +1 pero longitud distinta de 11 dígitos (ej. +178664534513)
+  if (raw.startsWith('+1') && digits.length !== 11) {
+    return {
+      smsEligible: false,
+      category: 'FORMATO_INVALIDO_21211',
+      reason: `Número +1 con ${digits.length} dígitos (debe ser 11) — Twilio 21211`,
+      normalized: ''
+    };
+  }
+
+  // Sin signo +: 12-15 dígitos o 11 dígitos sin empezar en 1 => internacional fuera de +1
+  if (!raw.startsWith('+') && (digits.length > 11 || (digits.length === 11 && !digits.startsWith('1')))) {
+    return {
+      smsEligible: false,
+      category: 'NO_US_GEO_21408',
+      reason: 'Prefijo internacional sin +1 — Twilio 21408',
+      normalized: `+${digits}`
+    };
+  }
+
+  const nacional = digits.length === 11 ? digits.slice(1) : digits;
+  if (!isNanpValid(nacional)) {
+    return {
+      smsEligible: false,
+      category: 'AREA_INVALIDA_30005',
+      reason: `${explainPhoneRejection(raw)} — Twilio 30005`,
+      normalized: `+1${nacional}`
+    };
+  }
+
+  if (TOLL_FREE_AREA_CODES.has(nacional.slice(0, 3))) {
+    return {
+      smsEligible: false,
+      category: 'TOLL_FREE_30006',
+      reason: `Código Toll-Free (${nacional.slice(0, 3)}) no soporta SMS — Twilio 30006`,
+      normalized: `+1${nacional}`
+    };
+  }
+
+  return {
+    smsEligible: true,
+    category: 'OK_NANP',
+    reason: 'Válido +1 NANP apto para SMS',
+    normalized: `+1${nacional}`
+  };
+}
+
+/**
+ * Devuelve el objeto `dndSettings` parcial para activar DND SOLO en SMS cuando
+ * el teléfono no es apto para LC Phone USA. Devuelve `null` si el número es apto
+ * o si el contacto no tiene teléfono.
+ */
+export function buildSmsDndGuard(rawPhone = '') {
+  const raw = String(rawPhone || '').trim();
+  if (!raw) return null;
+  const check = classifySmsEligibility(raw);
+  if (check.smsEligible) return null;
+  return {
+    SMS: {
+      status: 'active',
+      message: `LOA Engine SMS Guard: ${check.category}`
+    }
+  };
+}
+
 /** Motivo por el que un teléfono se descarta (para auditoría legible). */
 export function explainPhoneRejection(rawPhone = '') {
   const raw = String(rawPhone || '').trim();

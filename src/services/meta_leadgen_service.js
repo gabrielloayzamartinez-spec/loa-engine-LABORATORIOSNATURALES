@@ -21,7 +21,7 @@ import { getMetaCandidateTokens, getMetaAdDetails, getMetaPageAccessToken, getMe
 import { recordMetaLeadPhoneMatch } from './meta_referral_store.js';
 import { getSedeByPageId, getPageMatrixEntry } from '../config/page_matrix.js';
 import { resolveFormIdFieldId, resolveFormMetaById, NOMBRE_FIELD_FORM_ID } from '../config/meta_forms.js';
-import { normalizeToE164 } from '../utils/geo_phone_sanitizer.js';
+import { normalizeToE164, buildSmsDndGuard } from '../utils/geo_phone_sanitizer.js';
 import { fetchConTimeout } from '../utils/http_timeout.js';
 import { ghlFetch } from '../utils/ghl_http_client.js';
 import { recordAuditEvent } from './audit_logger.js';
@@ -246,11 +246,16 @@ async function vincularEnSede(locationId, headers, phone, datos, sedeName) {
     producto: datos.tratamiento ? etiquetaProducto(datos.tratamiento) : null
   });
 
+  const smsDndGuard = buildSmsDndGuard(phone);
+
   // Si el contacto ya existe en GHL, actualizamos con contrato limpio (conservando sms-enviado)
   // y liberamos `assignedTo: null` para que no quede atrapado bajo Monitor SMS tras fusión.
   if (existente?.id) {
     const body = { tags: contrato.tags, assignedTo: null };
     if (customFields.length) body.customFields = customFields;
+    if (smsDndGuard && existente?.dndSettings?.SMS?.status !== 'active') {
+      body.dndSettings = smsDndGuard;
+    }
 
     try {
       await ghlFetch(`https://services.leadconnectorhq.com/contacts/${existente.id}`, {
@@ -270,6 +275,7 @@ async function vincularEnSede(locationId, headers, phone, datos, sedeName) {
     tags: contrato.tags,
     customFields
   };
+  if (smsDndGuard) createPayload.dndSettings = smsDndGuard;
   if (datos.fullName) createPayload.name = datos.fullName;
   if (datos.firstName) createPayload.firstName = datos.firstName;
   if (datos.lastName) createPayload.lastName = datos.lastName;
@@ -309,6 +315,9 @@ async function vincularEnSede(locationId, headers, phone, datos, sedeName) {
           });
           const putBody = { tags: dupContrato.tags, assignedTo: null };
           if (customFields.length) putBody.customFields = customFields;
+          if (smsDndGuard && dupContact?.dndSettings?.SMS?.status !== 'active') {
+            putBody.dndSettings = smsDndGuard;
+          }
           await ghlFetch(`https://services.leadconnectorhq.com/contacts/${dupContactId}`, {
             method: 'PUT', headers, body: JSON.stringify(putBody)
           }, 1, 'LeadgenDup');
