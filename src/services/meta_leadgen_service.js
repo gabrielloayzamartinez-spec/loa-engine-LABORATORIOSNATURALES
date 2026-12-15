@@ -26,6 +26,7 @@ import { fetchConTimeout } from '../utils/http_timeout.js';
 import { ghlFetch } from '../utils/ghl_http_client.js';
 import { recordAuditEvent } from './audit_logger.js';
 import { findContactByPhone, isCentralConfigured, resolveCustomFieldIds } from './dual_sync_service.js';
+import { resolverSedeCamposDinamicos } from './ghl_fields_map.js';
 import { aplicarContratoEtiquetas, etiquetaProveedor, etiquetaPagina, etiquetaProducto } from '../domain/ghl_tags.js';
 import { inferTreatmentFromCampaignOrUtm, resolveLeadProvider, resolveExplicitProviderFromMetaText, buildOrigenDeContacto } from '../agents/nlp_symptom_engine.js';
 import { normalizeTreatmentOrUnknown } from '../domain/clinical_vocabulary.js';
@@ -195,19 +196,31 @@ async function vincularEnSede(locationId, headers, phone, datos, sedeName) {
   }
 
   // Atribución de anuncio y chat fresco desde Meta (resuelve las 4 sedes incl. Roosevelt y Piura)
-  const sedeCf = resolveSedeCustomFields({ sede: sedeName, locationId });
-  const visCf = SEDE_ATTRIBUTION_VISIBLE_FIELDS[String(sedeName || '').toUpperCase()] || {};
+  let sedeCf = resolveSedeCustomFields({ sede: sedeName, locationId });
+  const sedeKeyUpper = String(sedeName || '').toUpperCase();
+  const hasStaticCf = Boolean(SEDES_GATEWAY[sedeKeyUpper]?.customFields);
+  if (!hasStaticCf || !sedeCf?.idAnuncio) {
+    try {
+      const dinamicos = await resolverSedeCamposDinamicos(locationId, headers);
+      if (dinamicos && Object.keys(dinamicos).length > 0) {
+        sedeCf = { ...(sedeCf || {}), ...dinamicos };
+      }
+    } catch { /* no crítico */ }
+  }
+  const visCf = SEDE_ATTRIBUTION_VISIBLE_FIELDS[sedeKeyUpper] || {};
   let atribucionIds = {};
-  if (!visCf.nombreAnuncio || !visCf.campanaMeta || !visCf.conjuntoAnuncios) {
+  if (!visCf.nombreAnuncio || !visCf.campanaMeta || !visCf.conjuntoAnuncios || !sedeCf?.idAnuncio) {
     try {
       atribucionIds = await resolveCustomFieldIds(locationId, headers);
     } catch { /* no crítico */ }
   }
 
+  const cfIdAnuncio = sedeCf?.idAnuncio || atribucionIds?.idAnuncio || null;
+  const cfAdIdAlt = sedeCf?.adIdAlt || atribucionIds?.adIdAlt || null;
   if (datos.adId) {
-    if (sedeCf?.idAnuncio) customFields.push({ id: sedeCf.idAnuncio, field_value: datos.adId });
-    if (sedeCf?.adIdAlt) customFields.push({ id: sedeCf.adIdAlt, field_value: datos.adId });
-    if (FIELD_META_AD_ID && FIELD_META_AD_ID !== sedeCf?.idAnuncio && FIELD_META_AD_ID !== sedeCf?.adIdAlt) {
+    if (cfIdAnuncio) customFields.push({ id: cfIdAnuncio, field_value: datos.adId });
+    if (cfAdIdAlt && cfAdIdAlt !== cfIdAnuncio) customFields.push({ id: cfAdIdAlt, field_value: datos.adId });
+    if (FIELD_META_AD_ID && FIELD_META_AD_ID !== cfIdAnuncio && FIELD_META_AD_ID !== cfAdIdAlt) {
       customFields.push({ id: FIELD_META_AD_ID, field_value: datos.adId });
     }
   }
@@ -363,7 +376,7 @@ export async function procesarLeadgen(payload) {
           recordAuditEvent({ type: 'LEADGEN_DETALLE_FALLIDO', severity: 'warn', leadgenId, pageId });
           continue;
         }
-        await procesarLeadDetalle(detalle, pageId, leadgenId);
+        await procesarLeadDetalle(detalle, pageId, leadgenId, change.value || null);
       }
     }
     return { ok: true };
@@ -379,12 +392,12 @@ export async function procesarLeadgen(payload) {
  * nombre y correo, vincula form_id + atribución en GHL (Sede + Central) y despacha
  * el Nivel 2 en background. Es la unidad compartida por ambas rutas.
  */
-async function procesarLeadDetalle(detalle, pageId, leadgenId = '') {
+async function procesarLeadDetalle(detalle, pageId, leadgenId = '', webhookValue = null) {
   const phone = extraerTelefono(detalle.field_data);
   const { fullName, firstName, lastName } = extraerNombre(detalle.field_data);
-  const formId = String(detalle.form_id || '').trim();
-  const adId = String(detalle.ad_id || '').trim();
-  const adgroupId = String(detalle.adset_id || detalle.adgroup_id || '').trim();
+  const formId = String(detalle.form_id || webhookValue?.form_id || '').trim();
+  const adId = String(detalle.ad_id || webhookValue?.ad_id || '').trim();
+  const adgroupId = String(detalle.adset_id || detalle.adgroup_id || webhookValue?.adgroup_id || '').trim();
 
   if (!phone) {
     recordAuditEvent({ type: 'LEADGEN_SIN_TELEFONO', severity: 'warn', leadgenId, pageId, formId });
