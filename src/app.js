@@ -289,9 +289,9 @@ setInterval(() => {
 
 global.liveLogs = [];
 global.pushLiveLog = (msg) => {
-  const time = new Date().toLocaleTimeString('es-PE', { hour12: false });
+  const time = new Date().toLocaleTimeString('es-PE', { hour12: false, timeZone: 'America/Lima' });
   global.liveLogs.unshift(`[${time}] ${msg}`);
-  if (global.liveLogs.length > 6) global.liveLogs.pop();
+  if (global.liveLogs.length > 18) global.liveLogs.pop();
 };
 
 const HEADERS_CONTACTS = GHL_HEADERS;
@@ -1356,12 +1356,20 @@ app.get('/health', (req, res) => {
                 <span id="val-vtigerConnectionMessage"></span>
               </div>
               <div class="metric-row">
-                <span class="metric-label">Contactos Empujados a GHL</span>
+                <span class="metric-label">Contactos Sincronizados (Nivel 3)</span>
                 <span class="metric-value val-green" id="val-vtigerSynced">${stats.vtigerSynced}</span>
               </div>
               <div class="metric-row">
-                <span class="metric-label">En Cola de Espera</span>
+                <span class="metric-label">Sincronizados Hoy</span>
+                <span class="metric-value val-blue" id="val-vtigerToday">0</span>
+              </div>
+              <div class="metric-row">
+                <span class="metric-label">En Cola / En Vuelo</span>
                 <span class="metric-value val-yellow" id="val-vtigerQueue">${stats.vtigerQueue}</span>
+              </div>
+              <div class="metric-row">
+                <span class="metric-label">Errores Nivel 3</span>
+                <span class="metric-value val-green" id="val-vtigerErrors">0</span>
               </div>
             </div>
 
@@ -1411,15 +1419,21 @@ app.get('/health', (req, res) => {
         </div>
 
         <script>
+          function escHtml(s) {
+            return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+          }
           async function fetchLiveStats() {
             try {
               const res = await fetch('/api/stats');
               const data = await res.json();
-              const fields = ['vtigerSynced', 'vtigerQueue', 'totalRuns'];
+              const fields = ['vtigerSynced', 'vtigerToday', 'vtigerQueue', 'vtigerErrors', 'totalRuns'];
               fields.forEach(f => {
                 const el = document.getElementById('val-' + f);
-                if (el && el.innerText !== String(data.stats[f])) {
+                if (el && data.stats && data.stats[f] !== undefined && el.innerText !== String(data.stats[f])) {
                   el.innerText = data.stats[f];
+                  if (f === 'vtigerErrors') {
+                    el.className = 'metric-value ' + (Number(data.stats[f]) > 0 ? 'val-red' : 'val-green');
+                  }
                 }
               });
               const vtigerConnEl = document.getElementById('val-vtigerConnectionStatus');
@@ -1429,7 +1443,7 @@ app.get('/health', (req, res) => {
                 vtigerConnEl.className = 'metric-value ' + (isOk ? 'val-green' : 'val-red');
                 const msgEl = document.getElementById('val-vtigerConnectionMessage');
                 if (msgEl) {
-                  msgEl.innerText = isOk ? 'Sincronización bidireccional activa' : data.vtigerConnectionStatus.message;
+                  msgEl.innerText = isOk ? 'Sync reactivo vTiger → GHL (Solo Lectura)' : data.vtigerConnectionStatus.message;
                 }
               }
               if (data.systemHealth) {
@@ -1451,7 +1465,7 @@ app.get('/health', (req, res) => {
                 if (logsEl) {
                   let html = '';
                   data.liveLogs.slice().reverse().forEach(log => {
-                    html += '<div class="terminal-line">' + log + '</div>';
+                    html += '<div class="terminal-line">' + escHtml(log) + '</div>';
                   });
                   if (html !== logsEl.innerHTML) {
                      logsEl.innerHTML = html;
@@ -1460,6 +1474,7 @@ app.get('/health', (req, res) => {
               }
             } catch (err) {}
           }
+          fetchLiveStats();
           setInterval(fetchLiveStats, 2500);
         </script>
       </body>
@@ -1467,15 +1482,24 @@ app.get('/health', (req, res) => {
   `);
 });
 
-app.get('/api/stats', (req, res) => {
+app.get('/api/stats', async (req, res) => {
   const systemHealth = {
     uptime: process.uptime(),
     memoryRss: process.memoryUsage().rss,
     ghlApiCalls: global.apiCounters.ghl,
     metaApiCalls: global.apiCounters.meta
   };
+  let n3 = null;
+  try { n3 = await getNivel3Status(); } catch { /* non-blocking */ }
+  const statsLive = {
+    ...stats,
+    vtigerSynced: n3?.contadores?.sincronizados ?? stats.vtigerSynced,
+    vtigerToday: n3?.limites?.consumoHoy ?? 0,
+    vtigerQueue: ((n3?.contadores?.encolados || 0) + (n3?.enVuelo || 0)) || stats.vtigerQueue,
+    vtigerErrors: n3?.contadores?.errores ?? 0
+  };
   res.json({ 
-    stats, 
+    stats: statsLive, 
     lastSyncTime, 
     metaConnectionStatus, 
     vtigerConnectionStatus,

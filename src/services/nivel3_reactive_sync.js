@@ -250,6 +250,10 @@ export async function procesarCambioVtiger(payload = {}, deps = {}) {
       for (const [k, ts] of ultimaSync) if (ts < corte) ultimaSync.delete(k);
     }
     contadores.sincronizados++;
+    if (global.pushLiveLog) {
+      const nombreLog = `${vContact?.firstname || ''} ${vContact?.lastname || ''}`.trim() || phone || 'Contacto';
+      global.pushLiveLog(`[NIVEL-3] ${nombreLog} → ${sede} (${r.created ? 'creado' : 'actualizado'})`);
+    }
     recordAuditEvent({
       type: 'NIVEL3_SYNC_OK',
       severity: 'info',
