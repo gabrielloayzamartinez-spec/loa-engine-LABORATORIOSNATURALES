@@ -1089,6 +1089,33 @@ export async function routeChatByContact(contactId, isLive = false, isDryRun = f
       console.log(`[Agente 3] [AD-ID] Resuelto desde referral del mensaje (${deMensajes.fecha || 'sin fecha'}): ${latestAdId}`);
     }
 
+    // [BLINDAJE ANTI-ATRIBUCIÓN HISTÓRICA EN REINGRESOS — 15/12]
+    // Si el contacto fue creado hace >24h respecto a su mensaje entrante de hoy y
+    // `lastAttributionSource` llegó SIN adId ni campaña nueva (ej. sessionSource='Social media',
+    // adId=null), NO se debe reciclar `attributionSource` / `attributions` / `currentAdId` /
+    // `contact.source` de meses atrás: eso pisaba la fanpage y el padecimiento del día.
+    const latestInboundMsg = allMessages.find(m => m?.direction === 'inbound' && m?.dateAdded);
+    const latestInboundTs = latestInboundMsg ? Date.parse(latestInboundMsg.dateAdded) : NaN;
+    const contactCreatedTs = contact?.dateAdded ? Date.parse(contact.dateAdded) : NaN;
+    const lastAttr = contact?.lastAttributionSource || null;
+    const lastAttrTienePauta = Boolean(
+      lastAttr && (
+        isValidMetaAdId(lastAttr.utmAdId || lastAttr.adId) ||
+        lastAttr.utmCampaign || lastAttr.campaign || lastAttr.utmMedium || lastAttr.adsetName || lastAttr.adSetName
+      )
+    );
+    const esReingresoSinAtribucionNueva = Boolean(
+      !deMensajes.adId &&
+      Number.isFinite(latestInboundTs) &&
+      Number.isFinite(contactCreatedTs) &&
+      (latestInboundTs - contactCreatedTs) > 24 * 60 * 60 * 1000 &&
+      lastAttr &&
+      !lastAttrTienePauta
+    );
+    if (esReingresoSinAtribucionNueva) {
+      console.log(`[Agente 3] [REINGRESO-LIMPIO] ${contactId}: reingreso (>24h) con lastAttributionSource sin pauta; se descarta atribución histórica para priorizar página y mensaje actual.`);
+    }
+
     // [EL RESPALDO CLAVE — SEGUNDO 0-1 DE AGENT 4]
     // Si GHL no trajo el referral en el mensaje, consultamos inmediatamente el almacén
     // de respaldo capturado de Meta en Segundo 0 por PSID (incluido pSid de GHL) o Fanpage.
@@ -1097,8 +1124,8 @@ export async function routeChatByContact(contactId, isLive = false, isDryRun = f
     if (!latestAdId) {
       const resAd = resolverAdId({
         mensajes: allMessages,
-        contacto: contact,
-        adIdActual: currentAdId,
+        contacto: esReingresoSinAtribucionNueva ? { ...contact, attributionSource: null, attributions: [] } : contact,
+        adIdActual: esReingresoSinAtribucionNueva ? null : currentAdId,
         psid: psidParaCache,
         pageId: targetPageId
       });
@@ -1119,13 +1146,16 @@ export async function routeChatByContact(contactId, isLive = false, isDryRun = f
     // asi que `latestCampaign`/`latestAdSetName` tomaban la campaña VIEJA y el origen
     // NO se actualizaba cuando el lead re-engañaba desde una campaña NUEVA (se perdia
     // el trabajo del dia). AHORA: el mas reciente PRIMERO (lastAttributionSource ->
-    // attributions al reves -> attributionSource como ultimo recurso).
+    // attributions al reves -> attributionSource como ultimo recurso, salvo en reingreso
+    // sin pauta nueva donde se bloquea el fallback histórico).
     const attributionSources = [];
     if (contact.lastAttributionSource) attributionSources.push(contact.lastAttributionSource);
-    if (contact.attributions && Array.isArray(contact.attributions)) {
-      attributionSources.push(...[...contact.attributions].reverse());
+    if (!esReingresoSinAtribucionNueva) {
+      if (contact.attributions && Array.isArray(contact.attributions)) {
+        attributionSources.push(...[...contact.attributions].reverse());
+      }
+      if (contact.attributionSource) attributionSources.push(contact.attributionSource);
     }
-    if (contact.attributionSource) attributionSources.push(contact.attributionSource);
 
     // [ATRIBUCIÓN MÁS RECIENTE] Helper para todo lo que refleja la interacción ACTUAL
     // (tratamiento, pauta pagada, canal). Evita caer en el PRIMER toque (attributionSource)
@@ -1165,7 +1195,8 @@ export async function routeChatByContact(contactId, isLive = false, isDryRun = f
     }
 
     // Fallback de AdSet desde campos personalizados existentes si ya se guardó previamente
-    if (!latestAdSetName) {
+    // (omitido en reingresos sin pauta nueva para no reciclar el AdSet de meses atrás)
+    if (!latestAdSetName && !esReingresoSinAtribucionNueva) {
       const existingAdset = existingCustomFields.find(f => (f.id === ADSET_ID_FIELD || f.id === UTM_TERM_FIELD) && f.value)?.value;
       if (isAdsetCandidate(existingAdset)) {
         latestAdSetName = String(existingAdset).trim();
@@ -1329,7 +1360,7 @@ export async function routeChatByContact(contactId, isLive = false, isDryRun = f
       : null;
 
     let leadgenMatch = null;
-    let targetAdId = latestAdId || currentAdId || null;
+    let targetAdId = latestAdId || (esReingresoSinAtribucionNueva ? null : currentAdId) || null;
     let targetAdName = null;
     let adCreativeFormId = null;
 
@@ -1505,7 +1536,7 @@ export async function routeChatByContact(contactId, isLive = false, isDryRun = f
       adsetName: latestAdSetName,
       adName: targetAdName,
       isPaidAd,
-      existingSource: contact.source
+      existingSource: esReingresoSinAtribucionNueva ? '' : contact.source
     });
 
     // Override para Lead Ads cuando campaña/adset no especificaron proveedor o tratamiento
