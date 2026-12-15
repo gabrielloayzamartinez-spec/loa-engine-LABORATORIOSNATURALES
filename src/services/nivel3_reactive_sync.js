@@ -251,8 +251,9 @@ export async function procesarCambioVtiger(payload = {}, deps = {}) {
     }
     contadores.sincronizados++;
     if (global.pushLiveLog) {
-      const nombreLog = `${vContact?.firstname || ''} ${vContact?.lastname || ''}`.trim() || phone || 'Contacto';
-      global.pushLiveLog(`[NIVEL-3] ${nombreLog} → ${sede} (${r.created ? 'creado' : 'actualizado'})`);
+      const nombreLog = `${registro?.firstname || ''} ${registro?.lastname || ''}`.trim() || registro?.homephone || registro?.mobile || id || 'Contacto';
+      const accionLog = resultado?.created ? 'creado' : (resultado?.skipped ? 'omitido' : 'actualizado');
+      global.pushLiveLog(`[NIVEL-3] ${nombreLog} → ${sede} (${accionLog})`);
     }
     recordAuditEvent({
       type: 'NIVEL3_SYNC_OK',

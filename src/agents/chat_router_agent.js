@@ -1037,8 +1037,47 @@ export async function routeChatByContact(contactId, isLive = false, isDryRun = f
     const UTM_MEDIUM_FIELD = sedeFields.utmMedium;
     const UTM_CAMPAIGN_FIELD = sedeFields.utmCampaign;
     const UTM_CONTENT_FIELD = sedeFields.utmContent;
+    const UTM_TERM_FIELD = sedeFields.utmTerm;
+    const ADSET_ID_FIELD = sedeFields.adsetId;
+    const SEDE_ASIGNADA_FIELD = sedeFields.sedeAsignada;
+    const ORIGEN_LEAD_FIELD = sedeFields.origenLead;
+    const TIENE_TELEFONO_FIELD = sedeFields.tieneTelefono;
+    const ULTIMA_INTERACCION_FIELD = sedeFields.ultimaInteraccion;
+    const PROVEEDOR_FIELD = sedeFields.proveedor;
+    // [AUDITORÍA 27/11 — CF FALTANTE EN N1] "Canal Captación" nunca lo escribía el
+    // router: sólo el Nivel 2 (desde cf_3507). Resultado medido: cobertura ~0% en los
+    // leads de Meta y la dimensión de canal dependía únicamente de la etiqueta.
+    const CANAL_CAPTACION_FIELD = sedeFields.canalCaptacion;
+    const PAGINA_ULTIMO_CHAT_FIELD = sedeFields.paginaUltimoChat || null;
+    const CANAL_ULTIMO_CHAT_FIELD = sedeFields.canalUltimoChat || null;
 
-    
+    // [ATRIBUCION VISIBLE] Campos claros (Nombre del Anuncio / Campaña Meta / Conjunto).
+    // Se resuelven POR NOMBRE (no estan en las tablas fijas por sede). Si aun no fueron
+    // creados, la resolucion devuelve null y simplemente no se escriben (no es critico).
+    const visFields = SEDE_ATTRIBUTION_VISIBLE_FIELDS[activeContext?.sedeId] || {};
+    let NOMBRE_ANUNCIO_FIELD = visFields.nombreAnuncio || null;
+    let CAMPANA_META_FIELD = visFields.campanaMeta || null;
+    let CONJUNTO_ANUNCIOS_FIELD = visFields.conjuntoAnuncios || null;
+    if (!NOMBRE_ANUNCIO_FIELD || !CAMPANA_META_FIELD || !CONJUNTO_ANUNCIOS_FIELD) {
+      try {
+        const atribucionIds = await resolveCustomFieldIds(activeLocationId, getGhlHeaders({ locationId: activeLocationId }));
+        NOMBRE_ANUNCIO_FIELD = NOMBRE_ANUNCIO_FIELD || atribucionIds.nombreAnuncio || null;
+        CAMPANA_META_FIELD = CAMPANA_META_FIELD || atribucionIds.campanaMeta || null;
+        CONJUNTO_ANUNCIOS_FIELD = CONJUNTO_ANUNCIOS_FIELD || atribucionIds.conjuntoAnuncios || null;
+      } catch { /* sin campos claros: se omite la escritura, no rompe el flujo */ }
+    }
+
+    const existingCustomFields = contact.customFields || [];
+    const rawCurrentAdId = existingCustomFields.find(f => (f.id === ID_ANUNCIO_FIELD || f.id === AD_ID_ALT_FIELD) && f.value)?.value;
+    const currentAdId = isValidMetaAdId(rawCurrentAdId) ? String(rawCurrentAdId).trim() : null;
+    const currentTratamiento = existingCustomFields.find(f => f.id === TRATAMIENTO_FIELD && f.value)?.value;
+    const currentVtigerNota = existingCustomFields.find(f => f.id === VTIGER_NOTAS_FIELD && f.value)?.value;
+
+ // A. FRESHNESS FIRST: DETECCIÓN DEL AD ID, ADSET (CONJUNTO DE ANUNCIOS), CAMPAÑA Y UTMS
+    let latestAdId = null;
+    let latestCampaign = null;
+    let latestMedium = null;
+    let latestAdSetName = null;
 
     // 1. Referral del mensaje (prioridad máxima para Ad ID). Se usa el resolutor
     //    SISTEMATICO: busca el ID en cualquier canal y en cualquier clave del
