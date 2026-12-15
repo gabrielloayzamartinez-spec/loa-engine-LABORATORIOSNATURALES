@@ -1205,11 +1205,13 @@ export async function routeChatByContact(contactId, isLive = false, isDryRun = f
 
  // B. ANÁLISIS INTELIGENTE DE SÍNTOMAS (NLP + LEARNING BRAIN) Y DATOS DE ENVÍO
     const combinedText = allMessages.map(m => m.body || '').join(' \n ');
-    // [FIX 28/10] Para inferir el PADECIMIENTO usamos SOLO los mensajes recientes
-    // (últimos 5, ya ordenados del más nuevo al más viejo): así "lo más reciente gana"
-    // y un padecimiento viejo no empata/gana al actual. El texto COMPLETO se conserva
-    // para extraer teléfono/dirección y detectar formularios (más abajo).
-    const textoRecienteNLP = allMessages.slice(0, 5).map(m => m.body || '').join(' \n ');
+    // [FIX 28/10 + 15/12] Para inferir el PADECIMIENTO usamos SOLO los mensajes ENTRANTES
+    // recientes del cliente (últimos 5 inbound, del más nuevo al más viejo): así ni un
+    // padecimiento viejo ni una plantilla saliente del bot (ej. "Nopal Natural") pisan
+    // lo que el cliente pidió hoy (ej. "MUESTRA GRATIS POTENCIA").
+    const inboundRecientesNLP = allMessages.filter(m => m?.direction === 'inbound').slice(0, 5);
+    const textoRecienteNLP = (inboundRecientesNLP.length > 0 ? inboundRecientesNLP : allMessages.slice(0, 5))
+      .map(m => m.body || '').join(' \n ');
 
     // [DETECCIÓN DE MENSAJE AUTOMÁTICO DE FORMULARIO DE META (EN MESSENGER O LEAD ADS)]
     // Usa el extractor unificado (`extractMessengerFormSubmission`) para inglés y español.
