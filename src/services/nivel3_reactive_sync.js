@@ -42,6 +42,7 @@ import { estaEnCooldown } from './reactive_cooldown.js';
 import { getStateStore } from './state/state_store.js';
 import { envInt } from '../config/secrets.js';
 import { fechaLimaISO } from '../domain/ventana_temporal.js';
+import { sendCrmConversionEvent } from './meta_capi_crm_service.js';
 
 const store = getStateStore('nivel3_reactive');
 const CURSOR_PREFIX = 'cursor:';
@@ -250,6 +251,45 @@ export async function procesarCambioVtiger(payload = {}, deps = {}) {
       for (const [k, ts] of ultimaSync) if (ts < corte) ultimaSync.delete(k);
     }
     contadores.sincronizados++;
+    // [META CAPI CRM] Retroalimentar ventas reales (Purchase) y leads calificados (QualifiedLead)
+    // de vTiger (solo lectura) hacia Meta Events Manager sin bloquear Nivel 3.
+    const phoneCapi = pickPhone(registroEfectivo);
+    const estadoVtigerUp = String(registroEfectivo?.cf_1876 || '').trim().toUpperCase();
+    const esCompradorCapi = esEventoOrden || comprasActuales > 0 || estadoVtigerUp === 'CONVERTIDO';
+    if (phoneCapi || registroEfectivo?.email) {
+      if (esCompradorCapi) {
+        const montoCapi = Number(resultado?.montoTotal || registroEfectivo?.cf_3392 || 0) || undefined;
+        sendCrmConversionEvent({
+          eventName: 'Purchase',
+          phone: phoneCapi,
+          email: registroEfectivo?.email,
+          firstName: registroEfectivo?.firstname,
+          lastName: registroEfectivo?.lastname,
+          city: registroEfectivo?.mailingcity,
+          state: registroEfectivo?.mailingstate,
+          zip: registroEfectivo?.mailingzip,
+          value: montoCapi,
+          currency: 'USD',
+          sede,
+          treatment: registroEfectivo?.cf_2610,
+          externalId: id
+        }).catch(() => {});
+      } else if (estadoVtigerUp && !/SIN\s*TRABAJAR|NO\s*CONTESTA|EQUIVOCADO|BASURA|INVALID/i.test(estadoVtigerUp)) {
+        sendCrmConversionEvent({
+          eventName: 'QualifiedLead',
+          phone: phoneCapi,
+          email: registroEfectivo?.email,
+          firstName: registroEfectivo?.firstname,
+          lastName: registroEfectivo?.lastname,
+          city: registroEfectivo?.mailingcity,
+          state: registroEfectivo?.mailingstate,
+          zip: registroEfectivo?.mailingzip,
+          sede,
+          treatment: registroEfectivo?.cf_2610,
+          externalId: id
+        }).catch(() => {});
+      }
+    }
     if (global.pushLiveLog) {
       const nombreLog = `${registro?.firstname || ''} ${registro?.lastname || ''}`.trim() || registro?.homephone || registro?.mobile || id || 'Contacto';
       const accionLog = resultado?.created ? 'creado' : (resultado?.skipped ? 'omitido' : 'actualizado');

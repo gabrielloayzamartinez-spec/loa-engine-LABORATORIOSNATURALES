@@ -30,6 +30,7 @@ import { resolverSedeCamposDinamicos } from './ghl_fields_map.js';
 import { aplicarContratoEtiquetas, etiquetaProveedor, etiquetaPagina, etiquetaProducto } from '../domain/ghl_tags.js';
 import { inferTreatmentFromCampaignOrUtm, resolveLeadProvider, resolveExplicitProviderFromMetaText, buildOrigenDeContacto } from '../agents/nlp_symptom_engine.js';
 import { normalizeTreatmentOrUnknown } from '../domain/clinical_vocabulary.js';
+import { rememberLeadgenId, sendCrmConversionEvent } from './meta_capi_crm_service.js';
 
 // ──────────────────────────────────────────────────────────────────────────────
 // 1. LECTURA DEL DETALLE DEL LEAD EN GRAPH API (App Maestra)
@@ -465,6 +466,21 @@ async function procesarLeadDetalle(detalle, pageId, leadgenId = '', webhookValue
     inferTreatmentFromCampaignOrUtm(campaignName) ||
     '';
   const tratamiento = normalizeTreatmentOrUnknown(rawTratamiento);
+  // [META CAPI CRM] Guardar lead_id por teléfono y reportar etapa Lead al Dataset de Meta
+  const metaLeadIdReal = leadgenId || detalle.id || null;
+  if (metaLeadIdReal && phone) {
+    rememberLeadgenId(phone, metaLeadIdReal);
+  }
+  sendCrmConversionEvent({
+    eventName: 'Lead',
+    leadId: metaLeadIdReal,
+    phone,
+    firstName,
+    lastName,
+    email,
+    sede: sedeName,
+    treatment: tratamiento
+  }).catch(() => {});
   const origenObj = buildOrigenDeContacto({
     pageId,
     pageName,
