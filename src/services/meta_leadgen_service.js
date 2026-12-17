@@ -468,6 +468,9 @@ async function procesarLeadDetalle(detalle, pageId, leadgenId = '', webhookValue
   const tratamiento = normalizeTreatmentOrUnknown(rawTratamiento);
   // [META CAPI CRM] Guardar lead_id por teléfono y reportar etapa Lead al Dataset de Meta
   const metaLeadIdReal = leadgenId || detalle.id || null;
+  const emailLead = Array.isArray(detalle.field_data)
+    ? (detalle.field_data.find(f => /email|correo/i.test(String(f?.name || '')))?.values?.[0] || null)
+    : null;
   if (metaLeadIdReal && phone) {
     rememberLeadgenId(phone, metaLeadIdReal);
   }
@@ -477,7 +480,7 @@ async function procesarLeadDetalle(detalle, pageId, leadgenId = '', webhookValue
     phone,
     firstName,
     lastName,
-    email,
+    email: emailLead,
     sede: sedeName,
     treatment: tratamiento
   }).catch(() => {});
