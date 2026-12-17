@@ -262,10 +262,14 @@ async function vincularEnSede(locationId, headers, phone, datos, sedeName) {
 
   const smsDndGuard = buildSmsDndGuard(phone);
 
-  // Si el contacto ya existe en GHL, actualizamos con contrato limpio (conservando sms-enviado)
+  // Si el contacto ya existe en GHL, actualizamos con contrato limpio y fuente más reciente
   // y liberamos `assignedTo: null` para que no quede atrapado bajo Monitor SMS tras fusión.
+  const sourceLeadgen = datos.origenLead
+    ? (canalGanadorTag === 'canal-messenger-form' ? datos.origenLead.replace(/-FORM-/i, '-FB-MSGR-FORM-') : datos.origenLead)
+    : null;
   if (existente?.id) {
     const body = { tags: contrato.tags, assignedTo: null };
+    if (sourceLeadgen) body.source = sourceLeadgen;
     if (customFields.length) body.customFields = customFields;
     if (smsDndGuard && existente?.dndSettings?.SMS?.status !== 'active') {
       body.dndSettings = smsDndGuard;
@@ -289,6 +293,7 @@ async function vincularEnSede(locationId, headers, phone, datos, sedeName) {
     tags: contrato.tags,
     customFields
   };
+  if (sourceLeadgen) createPayload.source = sourceLeadgen;
   if (smsDndGuard) createPayload.dndSettings = smsDndGuard;
   if (datos.fullName) createPayload.name = datos.fullName;
   if (datos.firstName) createPayload.firstName = datos.firstName;
@@ -328,6 +333,9 @@ async function vincularEnSede(locationId, headers, phone, datos, sedeName) {
             producto: datos.tratamiento ? etiquetaProducto(datos.tratamiento) : null
           });
           const putBody = { tags: dupContrato.tags, assignedTo: null };
+          if (datos.origenLead) {
+            putBody.source = dupEsMsgrForm ? datos.origenLead.replace(/-FORM-/i, '-FB-MSGR-FORM-') : datos.origenLead;
+          }
           if (customFields.length) putBody.customFields = customFields;
           if (smsDndGuard && dupContact?.dndSettings?.SMS?.status !== 'active') {
             putBody.dndSettings = smsDndGuard;

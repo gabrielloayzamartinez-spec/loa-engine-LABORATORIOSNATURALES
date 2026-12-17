@@ -1331,6 +1331,16 @@ export async function upsertWithHistoryProtection(payload, ctx = {}) {
 
   delete body.postalCode;
 
+  // [SOBERANÍA DE FUENTE DE CONTACTO — ORIGEN MÁS RECIENTE DE LOA ENGINE]
+  // `contact.source` en GHL debe conservar siempre el origen estructurado más reciente
+  // generado por LOA Engine (ej. "PALACIOS-ERNESTO-FB-MSGR-Potencia"). Nivel 2/3 (vTiger)
+  // escribe su origen histórico en el CF "Origen Compra" / "Campaña Origen" sin pisar `source`.
+  const sourceActualGhl = String(existente?.source || '').trim();
+  const tieneOrigenEstructuradoN1 = /^(PALACIOS|BENAVIDES|ROOSEVELT|PIURA)-[A-Z0-9_]+-/i.test(sourceActualGhl);
+  if (tieneOrigenEstructuradoN1) {
+    delete body.source;
+  }
+
   // [BLINDAJE NOMBRES LEAD / DÍGITOS]
   // - GHL API v2 ignora `""` en firstName/lastName pero SÍ borra con `null`.
   // - Si vTiger no trae nombre real (`""`) y GHL tiene basura ("LEAD", dígitos), enviamos `null` para limpiarlo.
