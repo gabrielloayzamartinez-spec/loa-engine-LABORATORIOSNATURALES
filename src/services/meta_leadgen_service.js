@@ -28,7 +28,7 @@ import { recordAuditEvent } from './audit_logger.js';
 import { findContactByPhone, isCentralConfigured, resolveCustomFieldIds } from './dual_sync_service.js';
 import { resolverSedeCamposDinamicos } from './ghl_fields_map.js';
 import { aplicarContratoEtiquetas, etiquetaProveedor, etiquetaPagina, etiquetaProducto } from '../domain/ghl_tags.js';
-import { inferTreatmentFromCampaignOrUtm, resolveLeadProvider, resolveExplicitProviderFromMetaText, buildOrigenDeContacto } from '../agents/nlp_symptom_engine.js';
+import { inferTreatmentFromCampaignOrUtm, resolveLeadProvider, resolveExplicitProviderFromMetaText, buildOrigenDeContacto, PAGINAS_MULTI_PROVEEDOR } from '../agents/nlp_symptom_engine.js';
 import { normalizeTreatmentOrUnknown } from '../domain/clinical_vocabulary.js';
 import { rememberLeadgenId, sendCrmConversionEvent } from './meta_capi_crm_service.js';
 
@@ -451,12 +451,17 @@ async function procesarLeadDetalle(detalle, pageId, leadgenId = '', webhookValue
     createdTime: detalle.created_time || null
   });
 
-  // Proveedor: Campaña/AdSet de Meta > Catálogo Form > Página (permite multi-proveedor por página)
-  const proveedor =
-    resolveExplicitProviderFromMetaText(`${campaignName} ${adsetName} ${adName}`) ||
-    formMeta?.proveedor ||
-    pageEntry?.proveedor ||
-    resolveLeadProvider({ pageId, pageName, isPaidAd: true });
+  // Proveedor: en páginas exclusivas (Ultra, BioNatural Salud, Laboratorios Naturales BIO, etc.)
+  // manda siempre PAGE_MATRIX; solo en páginas multi-proveedor se permite override por campaña.
+  const esPaginaExclusiva = Boolean(pageEntry?.proveedor && !PAGINAS_MULTI_PROVEEDOR.has(String(pageId || '').trim()));
+  const proveedor = esPaginaExclusiva
+    ? pageEntry.proveedor
+    : (
+      resolveExplicitProviderFromMetaText(`${campaignName} ${adsetName} ${adName}`) ||
+      formMeta?.proveedor ||
+      pageEntry?.proveedor ||
+      resolveLeadProvider({ pageId, pageName, isPaidAd: true })
+    );
 
   const rawTratamiento =
     inferTreatmentFromCampaignOrUtm(adsetName) ||

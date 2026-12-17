@@ -396,6 +396,16 @@ export function resolveExplicitProviderFromMetaText(text = '') {
   return null;
 }
 
+// Únicas fanpages donde conviven campañas de más de un proveedor (ej. INHOUSE en Naturales BioNatural
+// o David/ERNESTO en Bio Naturales Roosevelt). En TODAS las demás páginas de PAGE_MATRIX (Ultra,
+// BioNatural Salud, Laboratorios Naturales BIO, BioHealth Natural, Bio Natural, BioNatural Fuerza, etc.)
+// la fanpage es 100% exclusiva de un solo proveedor y NINGUNA campaña vieja o UTM puede cambiarlo.
+export const PAGINAS_MULTI_PROVEEDOR = new Set([
+  '566501466542620', // Naturales BioNatural (Palacios)
+  '568453466348355', // Bio Naturales (Roosevelt)
+  '510617778807469'  // Naturales Bio Corp (Benavides)
+]);
+
 export function resolveLeadProvider({
   pageId = '',
   pageName = '',
@@ -405,15 +415,21 @@ export function resolveLeadProvider({
   isPaidAd = true,
   existingSource = ''
 } = {}) {
-  // Prioridad fresca: solo campaña / conjunto / anuncio actuales (NUNCA existingSource viejo)
+  const cleanPageName = (pageName || '').toUpperCase();
+  const cleanPageId = String(pageId || '').trim();
+  const provPorPageId = getProveedorByPageId(cleanPageId);
+
+  // 1. Si la fanpage es EXCLUSIVA en PAGE_MATRIX (Ultra=CLICK2RING, BioNatural Salud=IN_HOUSE,
+  //    Laboratorios Naturales BIO=IN_HOUSE, etc.), su proveedor oficial es INMUTABLE.
+  if (provPorPageId && !PAGINAS_MULTI_PROVEEDOR.has(cleanPageId)) {
+    return provPorPageId;
+  }
+
+  // 2. En fanpages multi-proveedor (o sin pageId), campaña/adset/anuncio fresco define proveedor
   const freshExplicit = resolveExplicitProviderFromMetaText(`${campaignName} ${adsetName} ${adName}`);
   if (freshExplicit) return freshExplicit;
 
-  const cleanPageName = (pageName || '').toUpperCase();
-  const cleanPageId = String(pageId || '').trim();
-
-  // 2. Mapeo Oficial por FANPAGE (FUENTE DE RESPALDO: page_matrix.js)
-  const provPorPageId = getProveedorByPageId(cleanPageId);
+  // 3. Mapeo Oficial por FANPAGE (PAGE_MATRIX)
   if (provPorPageId) return provPorPageId;
 
   // 3. Fallback por NOMBRE de fanpage (solo cuando no hay page id mapeado)

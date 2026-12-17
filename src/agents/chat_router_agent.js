@@ -597,6 +597,7 @@ export async function routeChatByContact(contactId, isLive = false, isDryRun = f
             fbMessages.push({
               id: m.id,
               pageId: pageId ? String(pageId) : null,
+              direction: m.direction || null,
               timestamp: new Date(m.dateAdded).getTime(),
               dateStr: m.dateAdded,
               adId: adIdMsg || null
@@ -695,7 +696,12 @@ export async function routeChatByContact(contactId, isLive = false, isDryRun = f
 
     let targetPageId = null;
     let targetPageName = null;
-    const newestMsg = fbMessages.length > 0 ? fbMessages[0] : null;
+    // Priorizar SIEMPRE el mensaje ENTRANTE (inbound) más reciente que traiga pageId real:
+    // evita perder la página si fbMessages[0] vino con pageId=null y evita que un mensaje
+    // saliente automático de otra fanpage pise la página donde escribió hoy el cliente.
+    const newestMsg = fbMessages.find(m => m.pageId && m.direction === 'inbound')
+      || fbMessages.find(m => m.pageId)
+      || null;
 
     if (newestMsg) {
       // El mensaje más reciente dicta a qué página acaba de escribir el usuario
@@ -1104,16 +1110,28 @@ export async function routeChatByContact(contactId, isLive = false, isDryRun = f
         lastAttr.utmCampaign || lastAttr.campaign || lastAttr.utmMedium || lastAttr.adsetName || lastAttr.adSetName
       )
     );
-    const esReingresoSinAtribucionNueva = Boolean(
-      !deMensajes.adId &&
+    const prevPaginaTags = (contact?.tags || [])
+      .map(t => String(t || '').trim().toLowerCase())
+      .filter(t => t.startsWith('pagina-'));
+    const nuevaPaginaTag = hasRealFanpage && targetPageName ? etiquetaPagina(targetPageName) : null;
+    const cambioDeFanpage = Boolean(
+      nuevaPaginaTag &&
+      prevPaginaTags.length > 0 &&
+      !prevPaginaTags.includes(nuevaPaginaTag)
+    );
+    const esReingresoMayor24h = Boolean(
       Number.isFinite(latestInboundTs) &&
       Number.isFinite(contactCreatedTs) &&
-      (latestInboundTs - contactCreatedTs) > 24 * 60 * 60 * 1000 &&
-      lastAttr &&
-      !lastAttrTienePauta
+      (latestInboundTs - contactCreatedTs) > 24 * 60 * 60 * 1000
+    );
+    const esReingresoSinAtribucionNueva = Boolean(
+      !deMensajes.adId && (
+        cambioDeFanpage ||
+        (esReingresoMayor24h && (!lastAttr || !lastAttrTienePauta))
+      )
     );
     if (esReingresoSinAtribucionNueva) {
-      console.log(`[Agente 3] [REINGRESO-LIMPIO] ${contactId}: reingreso (>24h) con lastAttributionSource sin pauta; se descarta atribución histórica para priorizar página y mensaje actual.`);
+      console.log(`[Agente 3] [REINGRESO-LIMPIO] ${contactId}: ${cambioDeFanpage ? `cambio de fanpage (${prevPaginaTags.join(',')} -> ${nuevaPaginaTag})` : 'reingreso (>24h) sin pauta nueva'}; se descarta atribución histórica.`);
     }
 
     // [EL RESPALDO CLAVE — SEGUNDO 0-1 DE AGENT 4]
@@ -1122,9 +1140,12 @@ export async function routeChatByContact(contactId, isLive = false, isDryRun = f
     const psidParaCache = extraerPsidDeMensajes(allMessages) || extraerPsidDeContacto(contact);
     const convIdsParaCache = [...new Set(allMessages.map(m => m?.conversationId).filter(Boolean))];
     if (!latestAdId) {
+      const contactoParaAd = cambioDeFanpage
+        ? { ...contact, lastAttributionSource: null, attributionSource: null, attributions: [] }
+        : (esReingresoSinAtribucionNueva ? { ...contact, attributionSource: null, attributions: [] } : contact);
       const resAd = resolverAdId({
         mensajes: allMessages,
-        contacto: esReingresoSinAtribucionNueva ? { ...contact, attributionSource: null, attributions: [] } : contact,
+        contacto: contactoParaAd,
         adIdActual: esReingresoSinAtribucionNueva ? null : currentAdId,
         psid: psidParaCache,
         pageId: targetPageId
@@ -1134,7 +1155,7 @@ export async function routeChatByContact(contactId, isLive = false, isDryRun = f
         console.log(`[Agente 3] [RESPALDO-META] Ad ID resuelto desde ${resAd.fuente} (${resAd.evidencia}): ${latestAdId}`);
       } else {
         const cachedAdId = recallMergeSafeAdId({ convIds: convIdsParaCache, psid: psidParaCache });
-        if (cachedAdId) {
+        if (cachedAdId && !cambioDeFanpage) {
           latestAdId = cachedAdId;
           console.log(`[Agente 3] [MERGE-SHIELD] Ad ID recuperado tras fusión GHL: ${latestAdId}`);
         }
@@ -1142,14 +1163,10 @@ export async function routeChatByContact(contactId, isLive = false, isDryRun = f
     }
 
     // 2. Recopilar todas las fuentes de atribución disponibles en GHL ordenadas por recencia
-    // [ORDEN CORREGIDO — CRÍTICO] ANTES: `attributionSource` (PRIMER toque) iba PRIMERO,
-    // asi que `latestCampaign`/`latestAdSetName` tomaban la campaña VIEJA y el origen
-    // NO se actualizaba cuando el lead re-engañaba desde una campaña NUEVA (se perdia
-    // el trabajo del dia). AHORA: el mas reciente PRIMERO (lastAttributionSource ->
-    // attributions al reves -> attributionSource como ultimo recurso, salvo en reingreso
-    // sin pauta nueva donde se bloquea el fallback histórico).
     const attributionSources = [];
-    if (contact.lastAttributionSource) attributionSources.push(contact.lastAttributionSource);
+    if (contact.lastAttributionSource && !cambioDeFanpage) {
+      attributionSources.push(contact.lastAttributionSource);
+    }
     if (!esReingresoSinAtribucionNueva) {
       if (contact.attributions && Array.isArray(contact.attributions)) {
         attributionSources.push(...[...contact.attributions].reverse());
@@ -1343,13 +1360,15 @@ export async function routeChatByContact(contactId, isLive = false, isDryRun = f
             campaignName: latestCampaign
           });
         }
- // RECUPERACIÓN DE META AD ID REAL DESDE VTIGER (cf_2850)
-        if (!latestAdId && isValidMetaAdId(vContact.cf_2850)) {
-          latestAdId = String(vContact.cf_2850).trim();
-          console.log(`[Agente 3] [VTIGER] Meta Ad ID recuperado desde vTiger (cf_2850): ${latestAdId}`);
-        }
-        if (!latestCampaign && vContact.cf_3472) {
-          latestCampaign = vContact.cf_3472;
+ // RECUPERACIÓN DE META AD ID REAL DESDE VTIGER (cf_2850) — solo si NO es reingreso ni cambio de fanpage
+        if (!esReingresoSinAtribucionNueva) {
+          if (!latestAdId && isValidMetaAdId(vContact.cf_2850)) {
+            latestAdId = String(vContact.cf_2850).trim();
+            console.log(`[Agente 3] [VTIGER] Meta Ad ID recuperado desde vTiger (cf_2850): ${latestAdId}`);
+          }
+          if (!latestCampaign && vContact.cf_3472) {
+            latestCampaign = vContact.cf_3472;
+          }
         }
       }
     } catch (vErr) {
@@ -2064,11 +2083,8 @@ export async function routeChatByContact(contactId, isLive = false, isDryRun = f
     }
 
  // G. CONSTRUIR PAYLOAD ATÓMICO (1 SOLO PUT)
-    // [VISTAS OPTIMIZADAS FACEBOOK — USER MIXTO] Solo se emiten las 4 familias de
-    // etiquetas (prov-*, pagina-*, canal-*, producto-*) + protegidas (sms-enviado, alertas).
-    // No se usan sede-*, form-id-*, compro, lead-caliente, etc. (todo vive en CFs).
+    // [CONTRATO ESTRICTO 4 ETIQUETAS] Solo se emiten prov-*, pagina-*, canal-*, producto-* (cero etiquetas extra).
     const protectedAgregar = [];
-    if (duplicateCount > 1) protectedAgregar.push('alerta-duplicado-clic');
 
     const proveedorDeLaPagina = getPageMatrixEntry(targetPageId)?.proveedor || null;
     const contrato = aplicarContratoEtiquetas({
@@ -2386,9 +2402,6 @@ export async function routeChatByContact(contactId, isLive = false, isDryRun = f
             
             // 1. Remover el campo que causa el conflicto (GHL no permite 2 contactos con el mismo teléfono)
             delete updatePayload[conflictField];
-            
-            // 2. Añadir alerta visual
-            updatePayload.tags.push('alerta-duplicado-crm');
             
             // 3. Reintentar el PUT salvando el resto del contexto (Tags, Custom Fields, Tratamientos)
             const retryRes = await fetchWithRetry(`https://services.leadconnectorhq.com/contacts/${contactId}`, {

@@ -237,14 +237,9 @@ export function resolverAdId({
   const last = adIdDeAtribucion(contacto?.lastAttributionSource);
   if (last) return { adId: last, fuente: 'atribucion_ultima_ghl', evidencia: 'lastAttributionSource' };
 
-  // 4. Respaldo Clave de Meta Webhook por Fanpage reciente (ventana 5 min).
-  const targetPageId = pageId || extraerPageIdDeMensaje(mensajes[0]);
-  if (targetPageId) {
-    const pageRef = getLatestMetaReferralByPageId(targetPageId);
-    if (pageRef?.adId && isValidMetaAdId(pageRef.adId)) {
-      return { adId: pageRef.adId, fuente: 'respaldo_meta_webhook_page', evidencia: `Meta Webhook Page ${targetPageId} reciente` };
-    }
-  }
+  // [ELIMINADO PASO POR FANPAGE SIN PSID — 17/12]
+  // `getLatestMetaReferralByPageId` asignaba el Ad ID de OTRO cliente que escribió en la
+  // misma página en los últimos 5 min, contaminando proveedor y producto entre personas distintas.
 
   // 5. Historial de atribuciones (de la más reciente a la más antigua).
   if (Array.isArray(contacto?.attributions)) {

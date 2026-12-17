@@ -409,17 +409,46 @@ function esTipoConvMeta(cv) {
   return /facebook|fb_messenger|messenger|instagram|ig_/.test(tipo);
 }
 
+const PAGINA_EXCLUSIVA_A_PROV = {
+  'pagina-bionatural-ultra': 'prov-click2ring',
+  'pagina-bionatural-salud': 'prov-in-house',
+  'pagina-laboratorios-naturales-bio': 'prov-in-house',
+  'pagina-bio-vida-natural': 'prov-in-house',
+  'pagina-biohealth-natural': 'prov-en-casa-g',
+  'pagina-bio-natural': 'prov-click2ring',
+  'pagina-bionatural-fuerza': 'prov-in-house',
+  'pagina-bionatural-testosterona': 'prov-in-house',
+  'pagina-bionatural-diabetes': 'prov-in-house',
+  'pagina-bionatural-plus': 'prov-in-house',
+  'pagina-bio-natural-salud': 'prov-in-house',
+  'pagina-natural-bio': 'prov-in-house',
+  'pagina-bionatural': 'prov-in-house',
+  'pagina-bionatural-piura-inhouse': 'prov-in-house'
+};
+
 function convTieneAnomaliaContrato(cv) {
   if (!cv) return false;
   const tags = Array.isArray(cv.tags) ? cv.tags.map(t => String(t).trim().toLowerCase()) : [];
-  if (
-    tags.filter(t => t.startsWith('prov-')).length > 1
-    || tags.filter(t => t.startsWith('pagina-')).length > 1
-    || tags.filter(t => t.startsWith('canal-')).length > 1
-    || tags.filter(t => t.startsWith('producto-')).length > 1
-  ) {
+  const provs = tags.filter(t => t.startsWith('prov-'));
+  const pags = tags.filter(t => t.startsWith('pagina-'));
+  const canales = tags.filter(t => t.startsWith('canal-'));
+  const prods = tags.filter(t => t.startsWith('producto-'));
+  if (provs.length > 1 || pags.length > 1 || canales.length > 1 || prods.length > 1) {
     return true;
   }
+  // Si la conversación es de una página exclusiva y lleva un proveedor que no le pertenece, sanar
+  if (pags.length === 1 && provs.length === 1) {
+    const provEsperado = PAGINA_EXCLUSIVA_A_PROV[pags[0]];
+    if (provEsperado && provs[0] !== provEsperado) return true;
+  }
+  // Si lleva etiquetas basura fuera de las 4 familias principales, sanar (con cooldown 15 min)
+  const tieneRuido = tags.some(t =>
+    !t.startsWith('prov-') &&
+    !t.startsWith('pagina-') &&
+    !t.startsWith('canal-') &&
+    !t.startsWith('producto-')
+  );
+  if (tieneRuido) return true;
   if (cv.assignedTo && esTipoConvMeta(cv)) return true;
   return false;
 }

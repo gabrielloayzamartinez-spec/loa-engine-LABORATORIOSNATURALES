@@ -76,11 +76,12 @@ for (const t of ['vtiger', 'vtiger-sincronizado', 'vtiger-status-vendido', 'form
   assert(esEtiquetaRuido(t), `"${t}" debe considerarse ruido`);
 }
 for (const t of ['cliente-vtiger', 'prospecto-vtiger', 'compro', 'sin-telefono', 'lead-caliente', 'convertido',
-                 'doble-ingreso-publicitario', 'alerta-reingreso-pauta', 'ia-jimena-atendiendo']) {
-  assert(esEtiquetaRuido(t), `"${t}" debe considerarse ruido (retirada del contrato)`);
+                 'doble-ingreso-publicitario', 'alerta-reingreso-pauta', 'ia-jimena-atendiendo',
+                 'sms-enviado', 'workflow1-rescate-redes', 'alerta-duplicado-clic', 'alerta-duplicado-crm']) {
+  assert(esEtiquetaRuido(t), `"${t}" debe considerarse ruido (fuera de las 4 principales)`);
 }
-for (const t of ['prov-ernesto', 'pagina-naturales-bionatural', 'canal-messenger', 'canal-messenger-form', 'canal-forms', 'producto-diabetes', 'sms-enviado']) {
-  assert(!esEtiquetaRuido(t), `"${t}" NO es ruido (es una etiqueta de trabajo/protegida)`);
+for (const t of ['prov-ernesto', 'pagina-naturales-bionatural', 'canal-messenger', 'canal-messenger-form', 'canal-forms', 'producto-diabetes']) {
+  assert(!esEtiquetaRuido(t), `"${t}" NO es ruido (es una de las 4 etiquetas principales)`);
 }
 
 // 6. CONTRATO: sobreviven las 4 dimensiones declaradas (prov, pagina, canal, producto) + sms-enviado, con reasignación limpia.
@@ -105,7 +106,7 @@ assert(tiene('prov-in-house') && !tiene('prov-ernesto'), 'un solo proveedor gana
 assert(tiene('pagina-naturales-bionatural') && !tiene('pagina-bio-natural'), 'una sola página ganadora');
 assert(tiene('canal-messenger') && !tiene('canal-forms') && !tiene('canal-form'), 'un solo canal canónico ganador');
 assert(tiene('producto-diabetes') && !tiene('producto-tetosterona'), 'un solo producto canónico ganador');
-assert(tiene('sms-enviado'), 'sms-enviado protegido para no perder historial SMS');
+assert(!tiene('sms-enviado') && caso.tags.length === 4, 'solo sobreviven exactamente las 4 etiquetas principales (sin sms-enviado ni extras)');
 assert(!caso.tags.some(t => t.startsWith('sede-')), 'la sede no va en etiqueta (va en el CF)');
 assert(!caso.tags.some(t => t.startsWith('cola-')), 'las colas ya no existen');
 assert(!tiene('vtiger') && !tiene('vtiger-sincronizado') && !tiene('vtiger-status-vendido'), 'el ruido de vTiger se retira');
@@ -126,7 +127,7 @@ assert(reasignado.tags.includes('prov-ernesto') && !reasignado.tags.includes('pr
 assert(reasignado.tags.includes('pagina-laboratorios-naturales-bio') && !reasignado.tags.includes('pagina-naturales-bionatural'), 'reasigna página');
 assert(reasignado.tags.includes('canal-forms') && !reasignado.tags.includes('canal-messenger'), 'reasigna canal');
 assert(reasignado.tags.includes('producto-potencia') && !reasignado.tags.includes('producto-diabetes'), 'reasigna producto');
-assert(reasignado.tags.includes('sms-enviado'), 'mantiene sms-enviado tras reasignación de Facebook');
+assert(!reasignado.tags.includes('sms-enviado') && reasignado.tags.length === 4, 'mantiene exactamente las 4 etiquetas principales tras reasignación');
 
 const segunda = aplicarContratoEtiquetas({
   actuales: reasignado.tags,
@@ -225,11 +226,11 @@ const mergeConN1 = mergeTagsPreservingStatus(
 );
 assert(mergeConN1.tags.includes('prov-ernesto') && !mergeConN1.tags.includes('prov-in-house'),
   'N2/N3 respeta prov-* vivo de Nivel 1 sin duplicar proveedor');
-assert(mergeConN1.tags.includes('canal-messenger-form') && mergeConN1.tags.includes('sms-enviado'),
-  'N2/N3 conserva canal-messenger-form y sms-enviado intactos');
+assert(mergeConN1.tags.includes('canal-messenger-form') && !mergeConN1.tags.includes('sms-enviado') && mergeConN1.tags.length === 4,
+  'N2/N3 conserva las 4 etiquetas de Nivel 1 y depura etiquetas extra');
 
 const mergeSinN1 = mergeTagsPreservingStatus(['sms-enviado'], ['prov-in-house']);
-assert(mergeSinN1.tags.includes('prov-in-house') && mergeSinN1.tags.includes('sms-enviado'),
-  'N2/N3 sí inyecta prov-* de vTiger cuando el contacto aún no tiene proveedor en GHL');
+assert(mergeSinN1.tags.includes('prov-in-house') && !mergeSinN1.tags.includes('sms-enviado'),
+  'N2/N3 sí inyecta prov-* de vTiger cuando el contacto aún no tiene proveedor en GHL y depura extras');
 
 console.log(`[SUCCESS] ${pasadas} aserciones del contrato de etiquetas y Nivel 1 validadas al 100%.`);

@@ -40,21 +40,13 @@ export const TAGS_ESTADO = {
 export const ESTADO_DEPURADO = new Set(Object.values(TAGS_ESTADO));
 
 /**
- * [ETIQUETAS PROTEGIDAS — 27/11] NO son del contrato de vistas, pero el CÓDIGO las
- * escribe y las lee: si se borran, se rompen flujos reales.
- *   · alerta-duplicado-clic / alerta-duplicado-crm → los pone el router al detectar
- *     doble clic de pauta; master_processor los consulta.
- *   · doble-ingreso-publicitario / alerta-reingreso-pauta → ad_attribution_engine,
- *     master_processor e historial_healer los usan para decidir reingresos.
- *   · ia-jimena-atendiendo / workflow1-rescate-redes → los usa el workflow de GHL.
- * Se pueden ampliar por entorno con GHL_TAGS_PROTEGIDAS=a,b,c
+ * [CONTRATO ESTRICTO DE 4 ETIQUETAS — 17/12]
+ * Directiva operativa: SOLO existen las 4 etiquetas principales en los contactos:
+ *   1) pagina-*   2) canal-*   3) producto-*   4) prov-*
+ * Ninguna etiqueta extra (`sms-enviado`, `workflow1-rescate-redes`, `alerta-duplicado-*`,
+ * etc.) se conserva ni se inyecta por defecto.
  */
-const PROTEGIDAS_POR_DEFECTO = [
-  'sms-enviado',
-  'alerta-duplicado-clic',
-  'alerta-duplicado-crm',
-  'workflow1-rescate-redes'
-];
+const PROTEGIDAS_POR_DEFECTO = [];
 
 export const TAGS_PROTEGIDAS = new Set([
   ...PROTEGIDAS_POR_DEFECTO,
