@@ -802,6 +802,19 @@ export async function routeChatByContact(contactId, isLive = false, isDryRun = f
     // SMS/WSP o un comprador del backfill. NO se le asigna dueño ni etiquetas.
     // (Antes el `else` de la asignación lo tiraba a REDES 1 por defecto: el incidente
     // recurrente "se reasignó a REDES 1 y 2".)
+    // [BLINDAJE SEGUNDO 0 — MESSENGER FORM PREMATURO]
+    // Cuando entra un Messenger Form (ej. Noel Flores / Carlos Hernandez en Laboratorios Naturales BIO),
+    // el webhook de GHL dispara en Segundo 0.2 ANTES de que GHL indexe la conversación (`allMessages = []`).
+    // Si `isAutoFormLead` es true pero `hasRealFanpage` es false en los primeros 30s de vida del contacto,
+    // esperamos 1.5s-4s (`return 'RETRY'`) para leer la página real del mensaje y no etiquetar a ciegas.
+    if (!hasRealFanpage && allMessages.length === 0 && isAutoFormLead) {
+      const edadMsForm = Date.now() - new Date(contact.dateAdded || 0).getTime();
+      if (Number.isFinite(edadMsForm) && edadMsForm < 30 * 1000) {
+        console.log(`[Agente 3] [FORM-PREMATURO-RETRY] ${contactId}: form detectado en Segundo 0 sin fanpage ni mensajes aún (${Math.round(edadMsForm / 1000)}s). Reintentando tras indexación GHL.`);
+        return 'RETRY';
+      }
+    }
+
     const esTransporteMeta = /facebook|messenger|fb[-_ ]?msg|instagram|ig[-_ ]?dm|form|lead[-_ ]?ad/.test(transportLimpio);
     if (!hasRealFanpage && !esTransporteMeta && !isAutoFormLead) {
       // [FIX 2026-11-26 — P4 AUDITORÍA] Si AÚN no hay conversación indexada (el chat

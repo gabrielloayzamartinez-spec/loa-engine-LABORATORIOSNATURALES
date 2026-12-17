@@ -1750,14 +1750,20 @@ app.post('/webhook/chat-router', async (req, res) => {
       return;
     }
 
-    // Llamar al Agente 3 de forma asíncrona inmediata (+ reintento rápido a los 4s si GHL aún no indexó)
+    // Llamar al Agente 3 de forma asíncrona inmediata (+ reintentos rápidos a 1.5s y 4.5s si GHL aún no indexó la conversación en Segundo 0)
     setImmediate(async () => {
       try {
-        const resChat = await routeChatByContact(contactId, true, false, { ...(targetLoc ? { locationId: targetLoc } : {}), origen: 'limpiador-bandejas' });
+        const ctxWebhook = { ...(targetLoc ? { locationId: targetLoc } : {}), origen: 'limpiador-bandejas' };
+        const resChat = await routeChatByContact(contactId, true, false, ctxWebhook);
         if (resChat === 'RETRY' || resChat === 'RETRY_INDEXING') {
-          setTimeout(() => {
-            routeChatByContact(contactId, true, false, { ...(targetLoc ? { locationId: targetLoc } : {}), origen: 'limpiador-bandejas' }).catch(() => {});
-          }, 4000);
+          setTimeout(async () => {
+            const r2 = await routeChatByContact(contactId, true, false, ctxWebhook).catch(() => null);
+            if (r2 === 'RETRY' || r2 === 'RETRY_INDEXING') {
+              setTimeout(() => {
+                routeChatByContact(contactId, true, false, ctxWebhook).catch(() => {});
+              }, 3000);
+            }
+          }, 1500);
         }
       } catch (rErr) {
         console.error("[Chat Router Webhook Error]:", rErr.message);

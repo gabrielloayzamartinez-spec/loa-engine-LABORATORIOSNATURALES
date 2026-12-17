@@ -37,7 +37,12 @@
  */
 
 import { isValidMetaAdId } from '../agents/nlp_symptom_engine.js';
+import { PAGE_MATRIX } from '../config/page_matrix.js';
 import { getMetaReferralByPsid, getLatestMetaReferralByPageId } from './meta_referral_store.js';
+
+const PAGE_NAME_TO_ID = Object.fromEntries(
+  Object.entries(PAGE_MATRIX).map(([id, e]) => [String(e.pageName || '').trim().toLowerCase(), id])
+);
 
 /** Claves que Meta/GHL usan para el ID del anuncio, en cualquier canal. */
 const CLAVES_AD_ID = new Set(['ad_id', 'adid', 'ad_id_', 'ads_id', 'adid_', 'ad_id_fb']);
@@ -116,6 +121,14 @@ export function extraerPageIdDeMensaje(mensaje) {
   ];
   for (const c of cands) {
     if (c && String(c).trim() !== '') return String(c).trim();
+  }
+  // Fallback seguro por nombre exacto de fanpage en meta.fb.pageName o encabezado "Página: <Nombre>"
+  const metaPageName = String(mensaje?.meta?.fb?.pageName || mensaje?.meta?.pageName || '').trim().toLowerCase();
+  if (metaPageName && PAGE_NAME_TO_ID[metaPageName]) return PAGE_NAME_TO_ID[metaPageName];
+  const bodyMatch = String(mensaje?.body || '').match(/^\s*P[áa]gina\s*:\s*(.+)$/im);
+  if (bodyMatch) {
+    const bName = bodyMatch[1].trim().toLowerCase();
+    if (PAGE_NAME_TO_ID[bName]) return PAGE_NAME_TO_ID[bName];
   }
   return null;
 }
