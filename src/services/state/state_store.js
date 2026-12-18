@@ -128,6 +128,26 @@ class FileStateDriver {
 // ------------------------------------------------------------------------------
 // DRIVER POSTGRES (FUENTE DE VERDAD DISTRIBUIDA)
 // ------------------------------------------------------------------------------
+let _pgSchemaInitPromise = null;
+
+function ensurePgSchema(pool) {
+  if (!_pgSchemaInitPromise) {
+    _pgSchemaInitPromise = pool.query(`
+      CREATE TABLE IF NOT EXISTS ${TABLE} (
+        namespace  TEXT NOT NULL,
+        key        TEXT NOT NULL,
+        value      JSONB NOT NULL,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (namespace, key)
+      )
+    `).catch((err) => {
+      _pgSchemaInitPromise = null;
+      throw err;
+    });
+  }
+  return _pgSchemaInitPromise;
+}
+
 class PostgresStateDriver {
   constructor(namespace, pool) {
     this.namespace = namespace;
@@ -136,15 +156,7 @@ class PostgresStateDriver {
   }
 
   async init() {
-    await this.pool.query(`
-      CREATE TABLE IF NOT EXISTS ${TABLE} (
-        namespace  TEXT NOT NULL,
-        key        TEXT NOT NULL,
-        value      JSONB NOT NULL,
-        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        PRIMARY KEY (namespace, key)
-      )
-    `);
+    await ensurePgSchema(this.pool);
     this.ready = true;
     return true;
   }
