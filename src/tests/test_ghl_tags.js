@@ -18,6 +18,8 @@ import { extraerPsidDeContacto } from '../services/ad_id_resolver.js';
 import { extractFormInfoFromCreative } from '../services/meta_api_service.js';
 import { mergeTagsPreservingStatus } from '../services/dual_sync_service.js';
 import { esParPaginaProveedorValido } from '../config/page_matrix.js';
+import { processAdIdCorrection } from '../agents/agent4_tag_corrector.js';
+import { getMetaReferralByPsid } from '../services/meta_referral_store.js';
 
 let pasadas = 0;
 function assert(cond, msg) {
@@ -263,5 +265,19 @@ const mergeEvitaHibridoNatBio = mergeTagsPreservingStatus(
 );
 assert(!mergeEvitaHibridoNatBio.tags.includes('prov-click2ring') && mergeEvitaHibridoNatBio.tags.includes('prov-ernesto'),
   'N2/N3 bloquea prov-click2ring sobre pagina-naturales-bionatural y resuelve prov-ernesto');
+
+// 14. Captura de referral en eventos is_echo por recipient PSID (nunca bajo pageId)
+await processAdIdCorrection({
+  sender: { id: '566501466542620' },
+  recipient: { id: '999888777666555' },
+  message: {
+    is_echo: true,
+    referral: { ad_id: '120251101038080607', source: 'ADS' }
+  }
+}, '566501466542620');
+assert(getMetaReferralByPsid('999888777666555')?.adId === '120251101038080607',
+  'Evento is_echo indexa el referral bajo el recipient PSID del cliente');
+assert(getMetaReferralByPsid('566501466542620') === null,
+  'Evento is_echo NO indexa el referral bajo el pageId de la fanpage');
 
 console.log(`[SUCCESS] ${pasadas} aserciones del contrato de etiquetas y Nivel 1 validadas al 100%.`);

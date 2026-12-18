@@ -32,7 +32,11 @@ export async function processAdIdCorrection(event, pageId = '') {
     if (!referral && !adId) return; // Sin referral ni ad_id en el evento
 
     const refParam = referral?.ref || '';
-    const senderPsid = event.sender?.id || '';
+    const isEchoFromPage = Boolean(event.message?.is_echo)
+      || (Boolean(pageId) && String(event.sender?.id || '').trim() === String(pageId).trim());
+    const senderPsid = isEchoFromPage
+      ? (event.recipient?.id || '')
+      : (event.sender?.id || '');
     const adTitle = referral?.ad_title || referral?.ads_context_data?.ad_title || '';
     const source = referral?.source || 'ADS';
     const type = referral?.type || 'OPEN_THREAD';

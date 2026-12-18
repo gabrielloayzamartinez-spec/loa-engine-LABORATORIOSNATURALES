@@ -11,6 +11,7 @@ import { ghlFetch, GHL_HEADERS } from '../utils/ghl_http_client.js';
 import { analyzeSymptoms, extractShippingData, buildVtigerSource, buildOrigenDeContacto, resolveLeadProvider, resolveExplicitProviderFromMetaText, resolveLeadSede, resolveLeadChannel, inferTreatmentFromCampaignOrUtm, isValidMetaAdId, isAdsetCandidate } from './nlp_symptom_engine.js';
 import { extraerAdIdDeMensaje, extraerAdIdDeMensajes, extraerPageIdDeMensaje, extraerPsidDeMensajes, extraerPsidDeContacto, resolverAdId } from '../services/ad_id_resolver.js';
 import { yaAtendido, marcarAtendido } from '../services/lead_activity_memory.js';
+import { getMetaReferralByPsid } from '../services/meta_referral_store.js';
 import { isContextualDuplicate } from './fuzzy_matcher.js';
 import { findVTigerContact } from '../services/vtiger_api_service.js';
 import { learningBrain } from '../services/learning_brain.js';
@@ -644,7 +645,26 @@ export async function routeChatByContact(contactId, isLive = false, isDryRun = f
       contactTagsLow.filter(t => t.startsWith('producto-')).length > 1;
     const tieneDuenoIndebidoEnMeta = Boolean(contact.assignedTo) && fbMessages.length > 0;
     const tieneProvEnContacto = provTagsLow.length > 0;
-    if (!isDryRun && !tieneDuplicadoFamilia && !tieneContaminacionPagProv && !tieneDuenoIndebidoEnMeta && yaAtendido(contactId, actividadMs) && tieneProvEnContacto) {
+    // [RESCATE DE AD ID EN ARMONIZADOR] Si el contacto ya fue marcado como atendido
+    // pero quedó SIN ID de Anuncio en sus campos y el respaldo en memoria (Agente 4)
+    // ya tiene su Ad ID por PSID, permitimos el re-ruteo para hidratar el Ad ID y UTMs.
+    const psidArmonizador = extraerPsidDeMensajes(allMessages) || extraerPsidDeContacto(contact);
+    const refEnRespaldo = psidArmonizador ? getMetaReferralByPsid(psidArmonizador) : null;
+    let tieneAdIdRecuperableEnRespaldo = false;
+    if (refEnRespaldo?.adId && isValidMetaAdId(refEnRespaldo.adId)) {
+      let armFields = resolveSedeCustomFields({ locationId: activeLocationId });
+      if (activeContext && !activeContext.customFields) {
+        try {
+          const din = await resolverSedeCamposDinamicos(activeLocationId, activeHeaders);
+          if (din && Object.keys(din).length > 0) armFields = din;
+        } catch { /* fallback estático */ }
+      }
+      const tieneAdIdValidoEnContacto = (contact.customFields || []).some(
+        f => (f.id === armFields?.idAnuncio || f.id === armFields?.adIdAlt) && isValidMetaAdId(f.value ?? f.field_value)
+      );
+      tieneAdIdRecuperableEnRespaldo = !tieneAdIdValidoEnContacto;
+    }
+    if (!isDryRun && !tieneDuplicadoFamilia && !tieneContaminacionPagProv && !tieneDuenoIndebidoEnMeta && !tieneAdIdRecuperableEnRespaldo && yaAtendido(contactId, actividadMs) && tieneProvEnContacto) {
       console.log(`[Agente 3] [ARMONIZADOR] ${contactId} ya atendido para la actividad ${new Date(actividadMs || 0).toISOString()} (${origenRuteoActual}). Se evita el resto del trabajo.`);
       // [FIX 2026-11-26 — ANTI-BUCLE] Ya está atendido Y etiquetado: es una salida
       // definitiva, se refresca la marca para que el radar no lo re-seleccione.
@@ -689,7 +709,7 @@ export async function routeChatByContact(contactId, isLive = false, isDryRun = f
     // ya porta sus 4 etiquetas del contrato, cortamos aquí sin tocar Meta, vTiger ni PUT.
     const newestInboundMs = ultimoEntrante?.dateAdded ? new Date(ultimoEntrante.dateAdded).getTime() : 0;
     if (newestInboundMs > actividadMs) actividadMs = newestInboundMs;
-    if (!isDryRun && !tieneDuplicadoFamilia && !tieneContaminacionPagProv && !tieneDuenoIndebidoEnMeta && mensajeMsEntrante === 0 && newestInboundMs > 0 && yaAtendido(contactId, newestInboundMs)) {
+    if (!isDryRun && !tieneDuplicadoFamilia && !tieneContaminacionPagProv && !tieneDuenoIndebidoEnMeta && !tieneAdIdRecuperableEnRespaldo && mensajeMsEntrante === 0 && newestInboundMs > 0 && yaAtendido(contactId, newestInboundMs)) {
       const tiene4 = contactTagsLow.filter(t => t.startsWith('prov-')).length === 1
         && contactTagsLow.filter(t => t.startsWith('pagina-')).length === 1
         && contactTagsLow.filter(t => t.startsWith('canal-')).length === 1

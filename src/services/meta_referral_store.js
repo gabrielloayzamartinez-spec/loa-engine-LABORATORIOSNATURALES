@@ -27,7 +27,7 @@ const store = getStateStore('meta_referrals');
 const DATA_DIR = path.join(process.cwd(), 'data');
 const BACKUP_FILE = path.join(DATA_DIR, 'state_meta_referrals.json');
 const LEAD_MATCH_FILE = path.join(DATA_DIR, 'state_meta_lead_matches.json');
-const DEFAULT_TTL_MS = 2 * 60 * 60 * 1000; // 2 horas
+const DEFAULT_TTL_MS = 24 * 60 * 60 * 1000; // 24 horas
 const LEAD_MATCH_TTL_MS = 24 * 60 * 60 * 1000; // 24 horas
 
 function ensureDataDir() {
