@@ -2,7 +2,7 @@ import { GHL_CONFIG, FB_PAGE_ID_MAP, PAGE_TAG_MAP, PALACIOS_USERS, SEDES_GATEWAY
 import { SEDE_ATTRIBUTION_VISIBLE_FIELDS } from '../config/routing_tables.js';
 import { toProductTag, PRODUCT_TAGS, normalizeTreatment, normalizeTreatmentOrUnknown, UNKNOWN_TREATMENT } from '../domain/clinical_vocabulary.js';
 import { resolveChannelFromEvent, detectSystemMessage, esCanalPermitido, extractMessengerFormSubmission } from '../utils/system_message_filter.js';
-import { getOwnerKeyByPageId, getPageMatrixEntry, getQueueTagByPageId, getSmartViewTagsByPageId, getProveedorTagByPageId } from '../config/page_matrix.js';
+import { getOwnerKeyByPageId, getPageMatrixEntry, getQueueTagByPageId, getSmartViewTagsByPageId, getProveedorTagByPageId, esParPaginaProveedorValido, esProveedorPermitidoEnPagina } from '../config/page_matrix.js';
 import { resolveDefaultFormIdByPageId, resolveFormIdFieldId, resolveFormMetaById } from '../config/meta_forms.js';
 import { recordAuditEvent } from '../services/audit_logger.js';
 import { resolveCustomFieldIds, limpiarNombre, esNombreBasura } from '../services/dual_sync_service.js';
@@ -631,14 +631,20 @@ export async function routeChatByContact(contactId, isLive = false, isDryRun = f
     // que corrió antes de capturar la página). Así quedaban atrapados sin etiqueta
     // para siempre. Ahora solo se salta si el contacto YA tiene proveedor asignado.
     const contactTagsLow = (contact.tags || []).map(t => String(t).trim().toLowerCase());
+    const provTagsLow = contactTagsLow.filter(t => t.startsWith('prov-'));
+    const pagTagsLow = contactTagsLow.filter(t => t.startsWith('pagina-'));
+    const tieneContaminacionPagProv =
+      pagTagsLow.length === 1 &&
+      provTagsLow.length === 1 &&
+      !esParPaginaProveedorValido(pagTagsLow[0], provTagsLow[0]);
     const tieneDuplicadoFamilia =
-      contactTagsLow.filter(t => t.startsWith('prov-')).length > 1 ||
-      contactTagsLow.filter(t => t.startsWith('pagina-')).length > 1 ||
+      provTagsLow.length > 1 ||
+      pagTagsLow.length > 1 ||
       contactTagsLow.filter(t => t.startsWith('canal-')).length > 1 ||
       contactTagsLow.filter(t => t.startsWith('producto-')).length > 1;
     const tieneDuenoIndebidoEnMeta = Boolean(contact.assignedTo) && fbMessages.length > 0;
-    const tieneProvEnContacto = contactTagsLow.some(t => t.startsWith('prov-'));
-    if (!isDryRun && !tieneDuplicadoFamilia && !tieneDuenoIndebidoEnMeta && yaAtendido(contactId, actividadMs) && tieneProvEnContacto) {
+    const tieneProvEnContacto = provTagsLow.length > 0;
+    if (!isDryRun && !tieneDuplicadoFamilia && !tieneContaminacionPagProv && !tieneDuenoIndebidoEnMeta && yaAtendido(contactId, actividadMs) && tieneProvEnContacto) {
       console.log(`[Agente 3] [ARMONIZADOR] ${contactId} ya atendido para la actividad ${new Date(actividadMs || 0).toISOString()} (${origenRuteoActual}). Se evita el resto del trabajo.`);
       // [FIX 2026-11-26 — ANTI-BUCLE] Ya está atendido Y etiquetado: es una salida
       // definitiva, se refresca la marca para que el radar no lo re-seleccione.
@@ -683,7 +689,7 @@ export async function routeChatByContact(contactId, isLive = false, isDryRun = f
     // ya porta sus 4 etiquetas del contrato, cortamos aquí sin tocar Meta, vTiger ni PUT.
     const newestInboundMs = ultimoEntrante?.dateAdded ? new Date(ultimoEntrante.dateAdded).getTime() : 0;
     if (newestInboundMs > actividadMs) actividadMs = newestInboundMs;
-    if (!isDryRun && !tieneDuplicadoFamilia && !tieneDuenoIndebidoEnMeta && mensajeMsEntrante === 0 && newestInboundMs > 0 && yaAtendido(contactId, newestInboundMs)) {
+    if (!isDryRun && !tieneDuplicadoFamilia && !tieneContaminacionPagProv && !tieneDuenoIndebidoEnMeta && mensajeMsEntrante === 0 && newestInboundMs > 0 && yaAtendido(contactId, newestInboundMs)) {
       const tiene4 = contactTagsLow.filter(t => t.startsWith('prov-')).length === 1
         && contactTagsLow.filter(t => t.startsWith('pagina-')).length === 1
         && contactTagsLow.filter(t => t.startsWith('canal-')).length === 1
@@ -727,7 +733,9 @@ export async function routeChatByContact(contactId, isLive = false, isDryRun = f
     let hasRealFanpage = Boolean(targetPageId || targetPageName);
 
     // [FORMULARIO META — DETECCIÓN Y RESOLUCIÓN TEMPRANA]
+    const hasRealPageFromMsg = Boolean(newestMsg?.pageId);
     const msgrFormInfo = extractMessengerFormSubmission(allMessages);
+    const permitAttrFormByMsg = !hasRealPageFromMsg || msgrFormInfo.isFormMessage;
     const attrFormId = contact.lastAttributionSource?.formId
       || contact.attributionSource?.formId
       || (Array.isArray(contact.attributions) ? [...contact.attributions].reverse().find(a => a?.formId)?.formId : null);
@@ -741,14 +749,14 @@ export async function routeChatByContact(contactId, isLive = false, isDryRun = f
       return low === 'canal-forms' || low === 'canal-messenger-form';
     });
     const isAutoFormLead = msgrFormInfo.isFormMessage
-      || Boolean(attrFormId)
+      || (permitAttrFormByMsg && Boolean(attrFormId))
       || (Boolean(cfFormIdVal) && allMessages.length === 0)
       || (hasFormChannelTag && allMessages.length === 0)
-      || Boolean((contact.tags || []).some(t => /^form-id-/i.test(String(t))));
+      || (permitAttrFormByMsg && Boolean((contact.tags || []).some(t => /^form-id-/i.test(String(t)))));
 
     let formMeta = null;
     const tagForm = (contact.tags || []).map(String).find(t => /^form-id-(\d+)$/i.test(t));
-    const formIdEarlyRaw = attrFormId
+    const formIdEarlyRaw = (permitAttrFormByMsg ? attrFormId : null)
       || cfFormIdVal
       || (tagForm ? tagForm.replace(/^form-id-/i, '') : (msgrFormInfo.formId || ''));
     if (isAutoFormLead) {
@@ -772,6 +780,10 @@ export async function routeChatByContact(contactId, isLive = false, isDryRun = f
       }
       if (!formMeta && targetPageId) {
         formMeta = resolveFormMetaById(resolveDefaultFormIdByPageId(targetPageId));
+      }
+      if (formMeta && hasRealPageFromMsg && targetPageId && formMeta.pageId && String(formMeta.pageId) !== String(targetPageId)) {
+        console.log(`[Agente 3] [FORM-PAGE-SHIELD] ${contactId}: formMeta pertenece a ${formMeta.pageId}, pero el mensaje real viene de ${targetPageId}. Se descarta formMeta.`);
+        formMeta = null;
       }
       if (formMeta) {
         if (formMeta.pageId) targetPageId = formMeta.pageId;
@@ -1126,11 +1138,18 @@ export async function routeChatByContact(contactId, isLive = false, isDryRun = f
     const prevPaginaTags = (contact?.tags || [])
       .map(t => String(t || '').trim().toLowerCase())
       .filter(t => t.startsWith('pagina-'));
+    const prevProvTags = (contact?.tags || [])
+      .map(t => String(t || '').trim().toLowerCase())
+      .filter(t => t.startsWith('prov-'));
+    const provPrevioIncompatible = Boolean(
+      hasRealFanpage &&
+      targetPageId &&
+      prevProvTags.some(pt => !esProveedorPermitidoEnPagina(targetPageId, pt))
+    );
     const nuevaPaginaTag = hasRealFanpage && targetPageName ? etiquetaPagina(targetPageName) : null;
     const cambioDeFanpage = Boolean(
-      nuevaPaginaTag &&
-      prevPaginaTags.length > 0 &&
-      !prevPaginaTags.includes(nuevaPaginaTag)
+      (nuevaPaginaTag && prevPaginaTags.length > 0 && !prevPaginaTags.includes(nuevaPaginaTag)) ||
+      provPrevioIncompatible
     );
     const esReingresoMayor24h = Boolean(
       Number.isFinite(latestInboundTs) &&
@@ -1948,7 +1967,7 @@ export async function routeChatByContact(contactId, isLive = false, isDryRun = f
     if (TIENE_TELEFONO_FIELD) customFieldsToUpdate.push({ id: TIENE_TELEFONO_FIELD, key: 'contact.tiene_telfono', field_value: (contact.phone || (shippingData && shippingData.hasPhone)) ? 'Sí' : 'No' });
     if (ULTIMA_INTERACCION_FIELD) customFieldsToUpdate.push({ id: ULTIMA_INTERACCION_FIELD, key: 'contact.ultima_interaccion', field_value: new Date().toISOString().split('T')[0] });
     // [ULTIMO CHAT] Página y canal del último contacto (para conteo por página/canal en Smart Lists).
-    if (PAGINA_ULTIMO_CHAT_FIELD && targetPageName) customFieldsToUpdate.push({ id: PAGINA_ULTIMO_CHAT_FIELD, key: 'contact.pagina_ultimo_chat', field_value: targetPageName });
+    if (PAGINA_ULTIMO_CHAT_FIELD && hasRealFanpage && targetPageName) customFieldsToUpdate.push({ id: PAGINA_ULTIMO_CHAT_FIELD, key: 'contact.pagina_ultimo_chat', field_value: targetPageName });
     if (CANAL_ULTIMO_CHAT_FIELD) {
       // [FIX ÚLTIMO CANAL] Valor humano-legible para la vista de chat:
       // 'Facebook' (Messenger), 'Messenger Form', 'Forms', 'WhatsApp', 'SMS'.
@@ -1964,14 +1983,24 @@ export async function routeChatByContact(contactId, isLive = false, isDryRun = f
     }
 
     // Extracción de Form ID e inyección en custom field id_form_clipo (KPI de formularios)
-    let targetFormId = attrFormId
-      ? String(attrFormId).trim()
-      : (leadgenMatch?.formId || adCreativeFormId || msgrFormInfo.formId || existingFormIdVal || null);
+    const formPerteneceAOtraPagina = (fid) => {
+      if (!fid || !targetPageId) return false;
+      const fm = resolveFormMetaById(fid);
+      return Boolean(fm?.pageId && String(fm.pageId) !== String(targetPageId));
+    };
+    const attrFormIdValido = attrFormId && !formPerteneceAOtraPagina(attrFormId) ? String(attrFormId).trim() : null;
+    const existingFormIdValido = existingFormIdVal && !formPerteneceAOtraPagina(existingFormIdVal) ? String(existingFormIdVal).trim() : null;
+    let targetFormId = attrFormIdValido
+      || leadgenMatch?.formId
+      || adCreativeFormId
+      || msgrFormInfo.formId
+      || existingFormIdValido
+      || null;
     if (!targetFormId) {
       const allKnownTags = [...(contact.tags || []), ...Array.from(newTagsSet)];
       for (const t of allKnownTags) {
         const m = String(t).match(/^form-id-(\d+)$/i);
-        if (m) {
+        if (m && !formPerteneceAOtraPagina(m[1])) {
           targetFormId = m[1];
           break;
         }

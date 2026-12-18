@@ -2,7 +2,7 @@ import express from 'express';
 import fs from 'fs';
 import path from 'path';
 import { GHL_CONFIG, META_CONFIG, FB_PAGE_ID_MAP, PAGE_TAG_MAP, PALACIOS_USERS, SEDES_GATEWAY, getGhlHeaders, getActiveSedes } from './config/index.js';
-import { getSedeByPageId } from './config/page_matrix.js';
+import { getSedeByPageId, esParPaginaProveedorValido } from './config/page_matrix.js';
 import { ghlFetch, GHL_HEADERS, getRateLimiterStatus, getConsumoPorServicio, getGhlRateState, hayCuotaRealDeFondo, factorDeRitmoDeFondo, getPresupuestoFondo, restaurarPresupuestoFondo, exportarPresupuestoFondo, getRepartoCuota, PRESUPUESTO_FONDO_DIARIO } from './utils/ghl_http_client.js';
 import { planDelDia, horaLima, franjaDeHora } from './config/quota_curve.js';
 import { processMasterContact } from './agents/master_processor.js';
@@ -390,10 +390,12 @@ function convTieneContratoLimpio(cv) {
   if (!cv || cv.assignedTo) return false;
   const tags = Array.isArray(cv.tags) ? cv.tags.map(t => String(t).trim().toLowerCase()) : [];
   if (!tags.length) return false;
-  return tags.filter(t => t.startsWith('prov-')).length === 1
-    && tags.filter(t => t.startsWith('pagina-')).length === 1
-    && tags.filter(t => t.startsWith('canal-')).length === 1
-    && tags.filter(t => t.startsWith('producto-')).length === 1;
+  const provs = tags.filter(t => t.startsWith('prov-'));
+  const pags = tags.filter(t => t.startsWith('pagina-'));
+  const canales = tags.filter(t => t.startsWith('canal-'));
+  const prods = tags.filter(t => t.startsWith('producto-'));
+  if (provs.length !== 1 || pags.length !== 1 || canales.length !== 1 || prods.length !== 1) return false;
+  return esParPaginaProveedorValido(pags[0], provs[0]);
 }
 
 // [AUTO-SANACIÓN DE FUSIONES SILENCIOSAS DE GHL]
@@ -409,23 +411,6 @@ function esTipoConvMeta(cv) {
   return /facebook|fb_messenger|messenger|instagram|ig_/.test(tipo);
 }
 
-const PAGINA_EXCLUSIVA_A_PROV = {
-  'pagina-bionatural-ultra': 'prov-click2ring',
-  'pagina-bionatural-salud': 'prov-in-house',
-  'pagina-laboratorios-naturales-bio': 'prov-in-house',
-  'pagina-bio-vida-natural': 'prov-in-house',
-  'pagina-biohealth-natural': 'prov-en-casa-g',
-  'pagina-bio-natural': 'prov-click2ring',
-  'pagina-bionatural-fuerza': 'prov-in-house',
-  'pagina-bionatural-testosterona': 'prov-in-house',
-  'pagina-bionatural-diabetes': 'prov-in-house',
-  'pagina-bionatural-plus': 'prov-in-house',
-  'pagina-bio-natural-salud': 'prov-in-house',
-  'pagina-natural-bio': 'prov-in-house',
-  'pagina-bionatural': 'prov-in-house',
-  'pagina-bionatural-piura-inhouse': 'prov-in-house'
-};
-
 function convTieneAnomaliaContrato(cv) {
   if (!cv) return false;
   const tags = Array.isArray(cv.tags) ? cv.tags.map(t => String(t).trim().toLowerCase()) : [];
@@ -436,10 +421,9 @@ function convTieneAnomaliaContrato(cv) {
   if (provs.length > 1 || pags.length > 1 || canales.length > 1 || prods.length > 1) {
     return true;
   }
-  // Si la conversación es de una página exclusiva y lleva un proveedor que no le pertenece, sanar
-  if (pags.length === 1 && provs.length === 1) {
-    const provEsperado = PAGINA_EXCLUSIVA_A_PROV[pags[0]];
-    if (provEsperado && provs[0] !== provEsperado) return true;
+  // Si la conversación lleva un par (pagina-*, prov-*) incompatible según PAGE_MATRIX (ej. Naturales BioNatural + CLICK2RING), sanar
+  if (pags.length === 1 && provs.length === 1 && !esParPaginaProveedorValido(pags[0], provs[0])) {
+    return true;
   }
   // Si lleva etiquetas basura fuera de las 4 familias principales, sanar (con cooldown 15 min)
   const tieneRuido = tags.some(t =>

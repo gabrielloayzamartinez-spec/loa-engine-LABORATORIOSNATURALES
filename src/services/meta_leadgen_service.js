@@ -19,7 +19,7 @@ import { META_CONFIG, SEDES_GATEWAY, getMetaConfigBySede, resolveSedeCustomField
 import { SEDE_ATTRIBUTION_VISIBLE_FIELDS } from '../config/routing_tables.js';
 import { getMetaCandidateTokens, getMetaAdDetails, getMetaPageAccessToken, getMetaFormDetails } from '../services/meta_api_service.js';
 import { recordMetaLeadPhoneMatch } from './meta_referral_store.js';
-import { getSedeByPageId, getPageMatrixEntry } from '../config/page_matrix.js';
+import { getSedeByPageId, getPageMatrixEntry, esProveedorPermitidoEnPagina } from '../config/page_matrix.js';
 import { resolveFormIdFieldId, resolveFormMetaById, NOMBRE_FIELD_FORM_ID } from '../config/meta_forms.js';
 import { normalizeToE164, buildSmsDndGuard } from '../utils/geo_phone_sanitizer.js';
 import { fetchConTimeout } from '../utils/http_timeout.js';
@@ -243,7 +243,10 @@ async function vincularEnSede(locationId, headers, phone, datos, sedeName) {
   if (datos.tratamiento && sedeCf?.tratamientoComprado) customFields.push({ id: sedeCf.tratamientoComprado, field_value: datos.tratamiento });
   if (datos.proveedor && sedeCf?.proveedor) customFields.push({ id: sedeCf.proveedor, field_value: datos.proveedor });
   if (sedeName !== 'Central' && sedeCf?.sedeAsignada) customFields.push({ id: sedeCf.sedeAsignada, field_value: sedeName });
-  const yaEsMsgrForm = (existente?.tags || []).some(t => String(t).trim().toLowerCase() === 'canal-messenger-form');
+  const pagTargetTag = datos.pageName ? etiquetaPagina(datos.pageName) : null;
+  const paginasExistentes = (existente?.tags || []).map(t => String(t).trim().toLowerCase()).filter(t => t.startsWith('pagina-'));
+  const mismaPaginaExistente = !pagTargetTag || paginasExistentes.length === 0 || paginasExistentes.includes(pagTargetTag);
+  const yaEsMsgrForm = mismaPaginaExistente && (existente?.tags || []).some(t => String(t).trim().toLowerCase() === 'canal-messenger-form');
   const canalGanadorTag = yaEsMsgrForm ? 'canal-messenger-form' : 'canal-forms';
   if (sedeCf?.canalCaptacion) customFields.push({ id: sedeCf.canalCaptacion, field_value: canalGanadorTag === 'canal-messenger-form' ? 'FB-MSGR-FORM' : 'FORM' });
   if (sedeCf?.canalUltimoChat) customFields.push({ id: sedeCf.canalUltimoChat, field_value: canalGanadorTag === 'canal-messenger-form' ? 'Messenger Form' : 'Forms' });
@@ -324,7 +327,9 @@ async function vincularEnSede(locationId, headers, phone, datos, sedeName) {
           }, 1, 'LeadgenDup');
           const dupContact = getDup.ok ? (await getDup.json())?.contact : null;
           const dupTags = Array.isArray(dupContact?.tags) ? dupContact.tags : [];
-          const dupEsMsgrForm = dupTags.some(t => String(t).trim().toLowerCase() === 'canal-messenger-form');
+          const dupPaginas = dupTags.map(t => String(t).trim().toLowerCase()).filter(t => t.startsWith('pagina-'));
+          const mismaPaginaDup = !pagTargetTag || dupPaginas.length === 0 || dupPaginas.includes(pagTargetTag);
+          const dupEsMsgrForm = mismaPaginaDup && dupTags.some(t => String(t).trim().toLowerCase() === 'canal-messenger-form');
           const dupContrato = aplicarContratoEtiquetas({
             actuales: dupTags,
             proveedor: datos.proveedor ? etiquetaProveedor(datos.proveedor) : null,
@@ -460,13 +465,16 @@ async function procesarLeadDetalle(detalle, pageId, leadgenId = '', webhookValue
   });
 
   // Proveedor: en páginas exclusivas (Ultra, BioNatural Salud, Laboratorios Naturales BIO, etc.)
-  // manda siempre PAGE_MATRIX; solo en páginas multi-proveedor se permite override por campaña.
+  // manda siempre PAGE_MATRIX; en páginas multi-proveedor se valida lista blanca por página.
   const esPaginaExclusiva = Boolean(pageEntry?.proveedor && !PAGINAS_MULTI_PROVEEDOR.has(String(pageId || '').trim()));
+  const explicitProv = resolveExplicitProviderFromMetaText(`${campaignName} ${adsetName} ${adName}`);
+  const explicitPermitido = explicitProv && esProveedorPermitidoEnPagina(pageId, explicitProv) ? explicitProv : null;
+  const formProvPermitido = formMeta?.proveedor && esProveedorPermitidoEnPagina(pageId, formMeta.proveedor) ? formMeta.proveedor : null;
   const proveedor = esPaginaExclusiva
     ? pageEntry.proveedor
     : (
-      resolveExplicitProviderFromMetaText(`${campaignName} ${adsetName} ${adName}`) ||
-      formMeta?.proveedor ||
+      explicitPermitido ||
+      formProvPermitido ||
       pageEntry?.proveedor ||
       resolveLeadProvider({ pageId, pageName, isPaidAd: true })
     );

@@ -38,7 +38,7 @@ import { ghlFetch } from '../utils/ghl_http_client.js';
 import { normalizeToE164, buildSanitizedGeoFields, splitCityAndState, isUsStateCode, isUsStateName, normalizeUsState } from '../utils/geo_phone_sanitizer.js';
 import { normalizeTreatment } from '../domain/clinical_vocabulary.js';
 import { aplicarContratoEtiquetas, etiquetaProveedor, etiquetaPagina, etiquetaCanal, etiquetaProducto, TAGS_ESTADO } from '../domain/ghl_tags.js';
-import { PAGE_MATRIX } from '../config/page_matrix.js';
+import { PAGE_MATRIX, esParPaginaProveedorValido, getProveedorTagPorPaginaTag } from '../config/page_matrix.js';
 import { clasificarCliente } from '../domain/segmentacion.js';
 import { recordAuditEvent } from './audit_logger.js';
 import { detectarSedeEnTexto } from './contact_collision_service.js';
@@ -699,12 +699,15 @@ export function mergeTagsPreservingStatus(actuales = [], nuevas = [], { tratamie
   // o promueve `producto-desconocido` -> `producto-<padecimiento>`.
   const arrActuales = Array.isArray(actuales) ? actuales : [];
   const normAct = arrActuales.map(t => String(t).trim().toLowerCase());
-  const yaTieneProv = normAct.some(t => /^prov-[a-z0-9-]+$/.test(t));
-  const yaTienePag = normAct.some(t => /^pagina-[a-z0-9-]+$/.test(t));
+  const provActual = normAct.find(t => /^prov-[a-z0-9-]+$/.test(t)) || null;
+  const pagActual = normAct.find(t => /^pagina-[a-z0-9-]+$/.test(t)) || null;
+  const yaTieneProv = Boolean(provActual);
+  const yaTienePag = Boolean(pagActual);
   const yaTieneCanal = normAct.some(t => /^canal-[a-z0-9-]+$/.test(t));
   const yaTieneProdReal = normAct.some(t => /^producto-[a-z0-9-]+$/.test(t) && t !== 'producto-desconocido');
 
   const arrNuevas = Array.isArray(nuevas) ? nuevas : [];
+  let provReemplazoPorPagina = null;
   const nuevasFiltradas = arrNuevas.filter(raw => {
     const t = String(raw || '').trim().toLowerCase();
     if (!t) return false;
@@ -712,8 +715,20 @@ export function mergeTagsPreservingStatus(actuales = [], nuevas = [], { tratamie
     if (yaTienePag && t.startsWith('pagina-')) return false;
     if (yaTieneCanal && t.startsWith('canal-')) return false;
     if (yaTieneProdReal && t.startsWith('producto-')) return false;
+    if (yaTieneProv && !yaTienePag && t.startsWith('pagina-')) {
+      return esParPaginaProveedorValido(t, provActual);
+    }
+    if (yaTienePag && !yaTieneProv && t.startsWith('prov-')) {
+      if (!esParPaginaProveedorValido(pagActual, t)) {
+        provReemplazoPorPagina = getProveedorTagPorPaginaTag(pagActual);
+        return false;
+      }
+    }
     return true;
   });
+  if (provReemplazoPorPagina && !nuevasFiltradas.some(t => String(t).trim().toLowerCase().startsWith('prov-'))) {
+    nuevasFiltradas.push(provReemplazoPorPagina);
+  }
 
   const prodPromovido = (!yaTieneProdReal && tratamiento && String(tratamiento).toLowerCase() !== 'desconocido')
     ? tratamiento

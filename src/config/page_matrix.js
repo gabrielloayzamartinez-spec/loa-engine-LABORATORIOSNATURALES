@@ -157,3 +157,71 @@ export function getSmartViewTagsByPageId(pageId) {
 
   return tags;
 }
+
+/**
+ * Fanpages multi-proveedor y sus ÚNICOS proveedores permitidos.
+ * Todas las demás páginas de PAGE_MATRIX son exclusivas de su `entry.proveedor`.
+ * Esto impide que texto de campaña/ad viejo o un cruce de GHL/vTiger contamine
+ * una fanpage (ej. CLICK2RING dentro de Naturales BioNatural).
+ */
+export const PROVEEDORES_PERMITIDOS_POR_PAGINA = {
+  '566501466542620': ['ERNESTO', 'IN_HOUSE'], // Naturales BioNatural (Palacios)
+  '568453466348355': ['IN_HOUSE', 'ERNESTO'], // Bio Naturales (Roosevelt)
+  '510617778807469': ['ERNESTO', 'IN_HOUSE']  // Naturales Bio Corp (Benavides)
+};
+
+function normalizarSlugProveedor(raw) {
+  const s = slugificar(String(raw || '').trim().replace(/^prov[-_]/i, ''));
+  if (!s) return '';
+  if (s === 'inhouse') return 'in-house';
+  if (s === 'redes2') return 'redes-2-benavides';
+  return s;
+}
+
+const PERMITIDOS_POR_PAGINA_TAG = (() => {
+  const map = new Map();
+  for (const [pageId, entry] of Object.entries(PAGE_MATRIX)) {
+    const pageTag = `pagina-${slugificar(entry.pageName)}`;
+    const lista = PROVEEDORES_PERMITIDOS_POR_PAGINA[pageId] || [entry.proveedor];
+    const slugs = new Set(lista.map(normalizarSlugProveedor).filter(Boolean));
+    map.set(pageTag, { pageId, oficialSlug: normalizarSlugProveedor(entry.proveedor), permitidos: slugs });
+  }
+  return map;
+})();
+
+/**
+ * Indica si un proveedor (raw o etiqueta `prov-*`) está permitido para una fanpage dada.
+ * Fail-open solo si `pageId` no está registrado en `PAGE_MATRIX`.
+ */
+export function esProveedorPermitidoEnPagina(pageId, proveedorRaw) {
+  const id = String(pageId || '').trim();
+  const entry = PAGE_MATRIX[id];
+  if (!entry) return true;
+  const provSlug = normalizarSlugProveedor(proveedorRaw);
+  if (!provSlug) return false;
+  const lista = PROVEEDORES_PERMITIDOS_POR_PAGINA[id] || [entry.proveedor];
+  return lista.some(p => normalizarSlugProveedor(p) === provSlug);
+}
+
+/**
+ * Valida la compatibilidad entre una etiqueta `pagina-*` y una `prov-*`.
+ * Si `paginaTag` corresponde a una página registrada en `PAGE_MATRIX`, solo
+ * devuelve true si `provTag` está permitido en esa página.
+ */
+export function esParPaginaProveedorValido(paginaTag, provTag) {
+  const pag = String(paginaTag || '').trim().toLowerCase();
+  const prov = normalizarSlugProveedor(provTag);
+  if (!pag || !prov) return true;
+  const info = PERMITIDOS_POR_PAGINA_TAG.get(pag);
+  if (!info) return true;
+  return info.permitidos.has(prov);
+}
+
+/**
+ * Devuelve la etiqueta `prov-<slug>` oficial de `PAGE_MATRIX` para una etiqueta `pagina-*`.
+ */
+export function getProveedorTagPorPaginaTag(paginaTag) {
+  const pag = String(paginaTag || '').trim().toLowerCase();
+  const info = PERMITIDOS_POR_PAGINA_TAG.get(pag);
+  return info?.oficialSlug ? `prov-${info.oficialSlug}` : null;
+}

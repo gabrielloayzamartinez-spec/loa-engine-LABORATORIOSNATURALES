@@ -17,6 +17,7 @@ import { resolveChannelFromEvent, extractMessengerFormSubmission } from '../util
 import { extraerPsidDeContacto } from '../services/ad_id_resolver.js';
 import { extractFormInfoFromCreative } from '../services/meta_api_service.js';
 import { mergeTagsPreservingStatus } from '../services/dual_sync_service.js';
+import { esParPaginaProveedorValido } from '../config/page_matrix.js';
 
 let pasadas = 0;
 function assert(cond, msg) {
@@ -232,5 +233,35 @@ assert(mergeConN1.tags.includes('canal-messenger-form') && !mergeConN1.tags.incl
 const mergeSinN1 = mergeTagsPreservingStatus(['sms-enviado'], ['prov-in-house']);
 assert(mergeSinN1.tags.includes('prov-in-house') && !mergeSinN1.tags.includes('sms-enviado'),
   'N2/N3 sí inyecta prov-* de vTiger cuando el contacto aún no tiene proveedor en GHL y depura extras');
+
+// 13. Blindaje anti-contaminación Cruzada Página <-> Proveedor (Palacios: Naturales BioNatural vs C2R)
+assert(resolveLeadProvider({ pageId: '566501466542620', campaignName: 'CLICK2RING - Palacios - Testo', isPaidAd: true }) === 'ERNESTO',
+  'CLICK2RING en campaña NO contamina Naturales BioNatural (resuelve ERNESTO)');
+assert(resolveLeadProvider({ pageId: '566501466542620', adName: 'CESAR - Diabetes', isPaidAd: true }) === 'ERNESTO',
+  'CESAR en anuncio NO contamina Naturales BioNatural (resuelve ERNESTO)');
+assert(esParPaginaProveedorValido('pagina-naturales-bionatural', 'prov-click2ring') === false,
+  'pagina-naturales-bionatural + prov-click2ring es inválido');
+assert(esParPaginaProveedorValido('pagina-naturales-bionatural', 'prov-ernesto') === true,
+  'pagina-naturales-bionatural + prov-ernesto es válido');
+assert(esParPaginaProveedorValido('pagina-naturales-bionatural', 'prov-in-house') === true,
+  'pagina-naturales-bionatural + prov-in-house es válido');
+assert(esParPaginaProveedorValido('pagina-bionatural-ultra', 'prov-click2ring') === true,
+  'pagina-bionatural-ultra + prov-click2ring es válido');
+assert(esParPaginaProveedorValido('pagina-bionatural-ultra', 'prov-ernesto') === false,
+  'pagina-bionatural-ultra + prov-ernesto es inválido');
+
+const mergeEvitaHibridoC2R = mergeTagsPreservingStatus(
+  ['prov-click2ring', 'canal-messenger'],
+  ['prov-ernesto', 'pagina-naturales-bionatural']
+);
+assert(!mergeEvitaHibridoC2R.tags.includes('pagina-naturales-bionatural'),
+  'N2/N3 NO inyecta pagina-naturales-bionatural sobre contacto que ya porta prov-click2ring');
+
+const mergeEvitaHibridoNatBio = mergeTagsPreservingStatus(
+  ['pagina-naturales-bionatural', 'canal-messenger'],
+  ['prov-click2ring']
+);
+assert(!mergeEvitaHibridoNatBio.tags.includes('prov-click2ring') && mergeEvitaHibridoNatBio.tags.includes('prov-ernesto'),
+  'N2/N3 bloquea prov-click2ring sobre pagina-naturales-bionatural y resuelve prov-ernesto');
 
 console.log(`[SUCCESS] ${pasadas} aserciones del contrato de etiquetas y Nivel 1 validadas al 100%.`);

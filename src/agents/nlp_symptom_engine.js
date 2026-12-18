@@ -1,7 +1,7 @@
 import { learningBrain } from '../services/learning_brain.js';
 import { resolveChannelFromEvent } from '../utils/system_message_filter.js';
 import { normalizeTreatment, UNKNOWN_TREATMENT } from '../domain/clinical_vocabulary.js';
-import { getSedeByPageId, getProveedorByPageId } from '../config/page_matrix.js';
+import { getSedeByPageId, getProveedorByPageId, PROVEEDORES_PERMITIDOS_POR_PAGINA, esProveedorPermitidoEnPagina } from '../config/page_matrix.js';
 
 /**
  * NLP Symptom Engine & Entity Extractor (Laboratorios Naturales)
@@ -400,11 +400,7 @@ export function resolveExplicitProviderFromMetaText(text = '') {
 // o David/ERNESTO en Bio Naturales Roosevelt). En TODAS las demás páginas de PAGE_MATRIX (Ultra,
 // BioNatural Salud, Laboratorios Naturales BIO, BioHealth Natural, Bio Natural, BioNatural Fuerza, etc.)
 // la fanpage es 100% exclusiva de un solo proveedor y NINGUNA campaña vieja o UTM puede cambiarlo.
-export const PAGINAS_MULTI_PROVEEDOR = new Set([
-  '566501466542620', // Naturales BioNatural (Palacios)
-  '568453466348355', // Bio Naturales (Roosevelt)
-  '510617778807469'  // Naturales Bio Corp (Benavides)
-]);
+export const PAGINAS_MULTI_PROVEEDOR = new Set(Object.keys(PROVEEDORES_PERMITIDOS_POR_PAGINA));
 
 export function resolveLeadProvider({
   pageId = '',
@@ -426,8 +422,14 @@ export function resolveLeadProvider({
   }
 
   // 2. En fanpages multi-proveedor (o sin pageId), campaña/adset/anuncio fresco define proveedor
+  //    SOLO si el proveedor explícito está permitido para esa página (ej. bloquea CLICK2RING en Naturales BioNatural).
   const freshExplicit = resolveExplicitProviderFromMetaText(`${campaignName} ${adsetName} ${adName}`);
-  if (freshExplicit) return freshExplicit;
+  if (freshExplicit) {
+    if (!provPorPageId || esProveedorPermitidoEnPagina(cleanPageId, freshExplicit)) {
+      return freshExplicit;
+    }
+    return provPorPageId;
+  }
 
   // 3. Mapeo Oficial por FANPAGE (PAGE_MATRIX)
   if (provPorPageId) return provPorPageId;
