@@ -57,34 +57,33 @@ services:
       - key: REDIS_URL
         sync: false
       - key: PERSISTENCE_DRIVER
-        value: file
+        value: postgres
       - key: DATABASE_URL
         sync: false
 
-      # ── NIVELES: operación por día ─────────────────────────────────────────
-      # N1 trabaja SOLO el día de hoy; N2 el histórico hasta ayer.
+      # ── NIVELES: operación completa y estable (N1 + N2 + N3) ───────────────
+      # N1 trabaja SOLO el día de hoy; N2 el histórico hasta ayer (bajo quota_curve).
       - key: N2_HASTA_AYER
         value: "true"
-      # Interruptor del histórico:
-      #   "true"  → además del día, recorre la cartera histórica (backfill completo)
-      #   "false" → arranque "solo hoy + reactivo" (no toca el histórico)
+      # Carril N2A (Histórico gradual protegido por cuota real de GHL)
       - key: N2_HISTORICO_ENABLED
-        value: "false"
-      # FASE 1 (solo N1): la completitud de CF (refill, curador, órdenes) queda apagada
-      # hasta que el etiquetado esté estable.
+        value: "true"
+      # Carril N2B (Reconciliación, Curador Bi-Direccional y Re-llenado Comercial)
       - key: N2_MANTENIMIENTO_ENABLED
-        value: "false"
-      # FASE 1 (solo N1): el reactivo de vTiger se enciende en el commit siguiente.
+        value: "true"
+      # Nivel 3 (vTiger Reactivo -> GHL + Meta CAPI cada 2 min)
       - key: NIVEL3_ENABLED
-        value: "false"
+        value: "true"
+      - key: NIVEL3_INTERVALO_MS
+        value: "120000"
       # Espejo: se publica el estado ACTUAL de vTiger (incluye correcciones).
       - key: GHL_MODO_ESPEJO
         value: "true"
-      # Radar: red de seguridad, no el mecanismo principal (el webhook manda).
+      # Radar: red de seguridad en tiempo real (15 s).
       - key: RADAR_ENABLED
         value: "true"
       - key: RADAR_INTERVALO_MS
-        value: "60000"
+        value: "15000"
       - key: TRABAJO_DIA_MS
         value: "900000"
       # Nivel 3 (reactivo por cambio en vTiger)
