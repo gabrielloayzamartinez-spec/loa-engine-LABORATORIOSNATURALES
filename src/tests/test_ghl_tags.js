@@ -19,6 +19,7 @@ import { extractFormInfoFromCreative } from '../services/meta_api_service.js';
 import { mergeTagsPreservingStatus } from '../services/dual_sync_service.js';
 import { esParPaginaProveedorValido } from '../config/page_matrix.js';
 import { processAdIdCorrection } from '../agents/agent4_tag_corrector.js';
+import { processMetaWebhook } from '../agents/meta_webhook_agent.js';
 import { getMetaReferralByPsid } from '../services/meta_referral_store.js';
 
 let pasadas = 0;
@@ -279,5 +280,20 @@ assert(getMetaReferralByPsid('999888777666555')?.adId === '120251101038080607',
   'Evento is_echo indexa el referral bajo el recipient PSID del cliente');
 assert(getMetaReferralByPsid('566501466542620') === null,
   'Evento is_echo NO indexa el referral bajo el pageId de la fanpage');
+
+// 15. Captura de referral en eventos entry.standby (Handover Protocol)
+await processMetaWebhook({
+  object: 'page',
+  entry: [{
+    id: '566501466542620',
+    standby: [{
+      sender: { id: '777666555444333' },
+      recipient: { id: '566501466542620' },
+      referral: { ad_id: '120251101038080607', source: 'ADS' }
+    }]
+  }]
+});
+assert(getMetaReferralByPsid('777666555444333')?.adId === '120251101038080607',
+  'Evento entry.standby (Handover Protocol) captura referral por PSID');
 
 console.log(`[SUCCESS] ${pasadas} aserciones del contrato de etiquetas y Nivel 1 validadas al 100%.`);

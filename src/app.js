@@ -49,6 +49,7 @@ import { esDeHoy as esDeHoyLima, inicioDiaLima as inicioDiaLimaCompartido } from
 import { arrancarControladores, encolarContacto, getEstadoGlobal as getControlGlobal, getEstadoSubcuenta as getControlSede, reintentarFallidos, pausarSede, reanudarSede, setProcesador as setProcesadorControl, hidratarControl } from './services/subaccount_controller.js';
 import { procedenciaLeads } from './services/lead_provenance.js';
 import { corregirOrigenesUltra, iniciarCorreccionUltraFondo, estadoCorreccionUltra, diagnosticarUtmsUltra } from './services/ultra_origin_corrector.js';
+import { getMetaReferralStoreStats } from './services/meta_referral_store.js';
 
 /**
  * Resultado de la prueba REAL de la credencial de la Cuenta Empresa.
@@ -536,7 +537,9 @@ function programarPulsoRapidoSede(sedeId, delayMs = 2500) {
 function dispararPulsosDesdePayloadMeta(payload) {
   const entries = Array.isArray(payload?.entry) ? payload.entry : [];
   for (const entry of entries) {
-    if (!Array.isArray(entry?.messaging) || entry.messaging.length === 0) continue;
+    const tieneEventos = (Array.isArray(entry?.messaging) && entry.messaging.length > 0)
+      || (Array.isArray(entry?.standby) && entry.standby.length > 0);
+    if (!tieneEventos) continue;
     const sede = getSedeByPageId(String(entry.id || '').trim());
     if (sede) programarPulsoRapidoSede(sede, 2500);
   }
@@ -1094,7 +1097,9 @@ app.get('/api/health', (req, res) => {
       // [VEREDICTO REAL] Prueba contra la API de Meta por sede: validez del token,
       // paginas alcanzadas y permiso `pages_messaging`. Un token vencido deja la
       // atribucion publicitaria en 'DESCONOCIDO' sin ningun otro sintoma.
-      credenciales: metaCredentialsStatus
+      credenciales: metaCredentialsStatus,
+      referralsStore: getMetaReferralStoreStats(),
+      webhooksRecibidos: stats.metaWebhooksReceived
     },
     infrastructure: {
       queue: queueStatus,
@@ -1791,6 +1796,7 @@ app.post('/webhook/meta', (req, res) => {
   // corta la conexión a los ~20s y reintenta si no hay ack rápido). El payload se
   // captura y se despacha a un worker en segundo plano: PROHIBIDO hacer GET/PUT a
   // GHL o consultar vTiger antes de este 200 OK.
+  stats.metaWebhooksReceived++;
   const payload = req.body;
   res.status(200).send('EVENT_RECEIVED');
 
@@ -1817,6 +1823,7 @@ app.get('/webhook/meta/leadgen', (req, res) => {
 // [META LEAD ADS — leadgen] Recepción del evento: captura form_id + teléfono y lo
 // vincula al contacto en GHL (Sede + Central). Fast-path: 200 inmediato + worker.
 app.post('/webhook/meta/leadgen', (req, res) => {
+  stats.metaWebhooksReceived++;
   const payload = req.body;
   res.status(200).send('EVENT_RECEIVED');
   setImmediate(() => {
@@ -1828,7 +1835,10 @@ app.post('/webhook/meta/leadgen', (req, res) => {
     //   · messaging / messaging_referrals  → processMetaWebhook (captura page_id + ad_id)
     //   · leadgen                          → procesarLeadgen
     const entries = Array.isArray(payload?.entry) ? payload.entry : [];
-    const esMessaging = entries.some(e => Array.isArray(e.messaging) && e.messaging.length > 0);
+    const esMessaging = entries.some(e =>
+      (Array.isArray(e.messaging) && e.messaging.length > 0) ||
+      (Array.isArray(e.standby) && e.standby.length > 0)
+    );
     const esLeadgen = entries.some(e => Array.isArray(e.changes) && e.changes.some(ch => ch.field === 'leadgen' || ch.field === 'lead'));
     if (esMessaging) {
       processMetaWebhook(payload).catch(err => console.error('[Meta Webhook Receptor Error]:', err.message));

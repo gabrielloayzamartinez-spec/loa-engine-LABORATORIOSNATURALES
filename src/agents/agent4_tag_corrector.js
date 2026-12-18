@@ -2,6 +2,7 @@ import { GHL_CONFIG, SEDES_GATEWAY, resolveSedeContext, getGhlHeaders } from '..
 import { normalizeTreatment } from '../domain/clinical_vocabulary.js';
 import { recordMetaReferral } from '../services/meta_referral_store.js';
 import { buscarAdIdProfundo } from '../services/ad_id_resolver.js';
+import { recordAuditEvent } from '../services/audit_logger.js';
 
 /**
  * Agente 4: Captura de Origen Publicitario en Segundo 0 (El Respaldo Clave)
@@ -44,6 +45,14 @@ export async function processAdIdCorrection(event, pageId = '') {
     if (!adId) {
       // Meta envió referral sin ad_id (caso ocasional en source:web); dejar traza diagnóstica
       console.log(`[AGENTE_4] [REFERRAL-SIN-AD-ID] PSID: ${senderPsid || 'N/A'} | Page: ${pageId} | Source: ${source} | Type: ${type}`);
+      recordAuditEvent({
+        type: 'META_REFERRAL_SIN_AD_ID',
+        severity: 'warn',
+        pageId,
+        psid: senderPsid || null,
+        source,
+        refType: type
+      });
       return;
     }
 
@@ -59,6 +68,15 @@ export async function processAdIdCorrection(event, pageId = '') {
     });
 
     if (record) {
+      recordAuditEvent({
+        type: 'META_REFERRAL_CAPTURADO',
+        severity: 'info',
+        pageId,
+        psid: senderPsid || null,
+        adId,
+        source,
+        refType: type
+      });
       const msg = `[AGENTE_4] [RESPALDO-CAPTURADO] Ad ID: ${adId} | PSID: ${senderPsid || 'N/A'} | Page: ${pageId} | Ref: ${refParam || 'N/A'}`;
       console.log(msg);
       if (global.pushLiveLog) global.pushLiveLog(msg);

@@ -64,6 +64,7 @@ async function getMetaUserProfile(psid, pageId) {
 
 import { processAdIdCorrection } from './agent4_tag_corrector.js';
 import { fetchConTimeout } from '../utils/http_timeout.js';
+import { recordAuditEvent } from '../services/audit_logger.js';
 
 /**
  * Procesar el Webhook Entrante de Meta
@@ -72,16 +73,31 @@ export async function processMetaWebhook(payload) {
   try {
     if (payload.object !== 'page') return;
 
-    for (const entry of payload.entry) {
+    for (const entry of (payload.entry || [])) {
       const pageId = entry.id;
-      const messagingEvents = entry.messaging || [];
+      const messagingEvents = [
+        ...(Array.isArray(entry.messaging) ? entry.messaging : []),
+        ...(Array.isArray(entry.standby) ? entry.standby : [])
+      ];
+
+      if (messagingEvents.length > 0) {
+        recordAuditEvent({
+          type: 'META_MESSAGING_WEBHOOK_RX',
+          severity: 'info',
+          pageId,
+          count: messagingEvents.length,
+          viaStandby: Boolean(entry.standby?.length)
+        });
+      }
 
       for (const event of messagingEvents) {
-        const senderPsid = event.sender?.id;
+        const isEchoFromPage = Boolean(event.message?.is_echo)
+          || (Boolean(pageId) && String(event.sender?.id || '').trim() === String(pageId).trim());
+        const psidLog = isEchoFromPage ? (event.recipient?.id || '') : (event.sender?.id || '');
         
         // 1. Loguear Recepción Rápida (Agente 1)
         if (event.message && !event.message.is_echo) {
-           if (global.pushLiveLog) global.pushLiveLog(`[META_WEBHOOK] [INFO] Mensaje recibido de PSID ${senderPsid}`);
+           if (global.pushLiveLog) global.pushLiveLog(`[META_WEBHOOK] [INFO] Mensaje recibido de PSID ${psidLog}`);
         }
 
         // 2. Disparar el Agente 4 (Analista/Corrector) de forma asíncrona para que analice si hay un referral (Ad ID)
